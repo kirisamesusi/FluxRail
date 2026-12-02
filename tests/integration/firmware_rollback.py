@@ -38,6 +38,7 @@ def create_rollback(build=None,reason='Mandatory archive before new firmware com
         relative=Path(name).relative_to('firmware/FluxRail')
         candidates=[ROOT/name,build/'arduino/sketch'/relative]
         candidates+=sorted((ROOT/'backups/firmware-rollback').glob('*/*/source/'+name))
+        candidates+=sorted((ROOT/'backups/firmware-rollback').glob('*/*/next-source/'+name))
         data=None
         for path in candidates:
             if not path.is_file():continue

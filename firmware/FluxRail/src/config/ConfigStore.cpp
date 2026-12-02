@@ -18,7 +18,8 @@ bool newer(uint32_t a, uint32_t b) {
 }
 } // namespace
 bool ConfigStore::readSlot(uint8_t slot, uint32_t &generation,
-                           common::DeviceConfig &out) {
+                           common::DeviceConfig &out,
+                           bool allow_calibration_downgrade) {
   if (!flash_.read(slot, 0, image_, kSlotBytes))
     return false;
   const auto n = get(image_ + 8), g = get(image_ + 12), rev = get(image_ + 16),
@@ -42,7 +43,8 @@ bool ConfigStore::readSlot(uint8_t slot, uint32_t &generation,
       return false;
   if (n < 4 || get(image_ + 256) != get(image_ + 4))
     return false;
-  if (!codec_.decode(image_ + 256, n, out) || out.revision != rev)
+  if (!codec_.decode(image_ + 256, n, out, allow_calibration_downgrade) ||
+      out.revision != rev)
     return false;
   generation = g;
   return true;
@@ -56,7 +58,7 @@ bool ConfigStore::load(common::DeviceConfig &out) {
     return false;
   for (uint8_t slot = 0; slot < 2; ++slot) {
     uint32_t g = 0;
-    if (readSlot(slot, g, verified_)) {
+    if (readSlot(slot, g, verified_, true)) {
       valid_slots_ |= uint8_t(1u << slot);
       if (active_slot_ < 0 || newer(g, generation_)) {
         out = verified_;

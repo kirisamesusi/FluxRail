@@ -229,14 +229,24 @@ size_t DeviceCodec::encode(const common::DeviceConfig &c, uint8_t *p,
   return b.ok ? b.pos : 0;
 }
 bool DeviceCodec::decode(const uint8_t *p, size_t n,
-                         common::DeviceConfig &out) {
+                         common::DeviceConfig &out,
+                         bool allow_calibration_downgrade) {
   if (!p || n < 4)
     return false;
   ::new (static_cast<void *>(&candidate_)) common::DeviceConfig{};
   Bytes b{nullptr, p, 0, n, true};
   snapshot(b, candidate_);
-  if (!b.ok || b.pos != n || !validDevice(candidate_))
+  if (!b.ok || b.pos != n)
     return false;
+  if (!validDevice(candidate_)) {
+    // 固件升级收紧曲线连续检查时，仅降级未通过新检查但结构合法的旧校准，保留全部模板与启动模式。
+    if (!allow_calibration_downgrade || !candidate_.calibration.valid ||
+        !hall::validateCalibrationStructure(candidate_.calibration))
+      return false;
+    candidate_.calibration = hall::Calibration{};
+    if (!validDevice(candidate_))
+      return false;
+  }
   out = candidate_;
   return true;
 }

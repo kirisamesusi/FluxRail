@@ -1,4 +1,6 @@
-import { applyAndSave } from './workflows.js';
+import { applyAndSave, errorReason, readWithBusyRetry, isBusyError } from './workflows.js';
+import { SensorWatch, sensorStates, statusDiagnostics } from './diagnostics.js';
+import { baseBubble as bubbleFor, recoveryAction, connectionStateText, disconnectedBubble, expectedDropActive, pollOutcome, pickPort, serialMatches, EXPECTED_DROP_MS } from './bubble.js';
 import { mountGainControl } from './gain-control.js';
 import { mountConfirmation } from './confirmation.js';
 import { templateAction } from './template-actions.js';
@@ -24,6 +26,11 @@ const $ = id => document.getElementById(id);
 const confirmChange = mountConfirmation($('confirmation-dialog'));
 let client = null, device = null, busy = false, connecting = false, listening = null, importCandidate = null, recording = false, records = [], dropped = 0, pollTimer = null;
 let advancedSource = 7, selection = { type: 'key', id: 2 }, renaming = false, savedActive = null;
+// 重新连接：记住上次授权的串口对象（模拟会话记 lastSimulated），不再弹选择框。
+// expectedDrop：用户确认重启 / 进入UF2后设备断开属于预期结果，不报红色“连接失败”。
+// drop：当前断开的原因（null＝用户主动断开 / { expected: op } / { error }），供气泡与 #connection-state 使用。
+let lastPort = null, lastSerial = null, lastSimulated = false, reconnectable = false, expectedDrop = null, drop = null, pollFailures = 0;
+const sensorWatch = new SensorWatch();
 const palettes = { global: createPalette('global'), key: createPalette('key') };
 const firmwareUpdate = new FirmwareUpdate({ result: $('uf2-result'), version: $('version-result'), current: $('current-firmware'), getConnection: () => client?.alive && device?.ready ? { hello: device.hello, simulated: !!client.port.simulated } : null });
 
@@ -63,9 +70,9 @@ function renderHistory() {
   $('history').replaceChildren(...(history.length ? history.map(entry => { const row = h('div', { class: 'logrow' + (entry.fresh ? ' new' : '') }, h('time', { text: entry.time }), h('span', { text: entry.text })); entry.fresh = false; return row; }) : [h('div', { class: 'log-empty', text: '还没有操作记录' })]));
 }
 /** kind: ok / info / warn / err。成功和提示约5秒后淡出回到常驻状态；出错不自动消失。 */
-function say(kind, text, { ms = 5000, log = true } = {}) {
+function say(kind, text, { ms = 5000, log = true, source = '' } = {}) {
   const at = text.indexOf('。');
-  flash = { kind, title: at < 0 ? text : text.slice(0, at), body: at < 0 ? '' : text.slice(at + 1) };
+  flash = { kind, title: at < 0 ? text : text.slice(0, at), body: at < 0 ? '' : text.slice(at + 1), source };
   clearTimeout(flashTimer);
   if (kind !== 'err' && ms) flashTimer = setTimeout(() => { flash = null; renderBubble(); }, ms);
   if (log) addHistory(text);
@@ -74,27 +81,35 @@ function say(kind, text, { ms = 5000, log = true } = {}) {
 function notice(text, error = false) { say(error ? 'err' : 'ok', text); }
 function clearFlash() { clearTimeout(flashTimer); flash = null; }
 function draftChanges() { return device?.draft && device.profile ? changeList(device.profile, device.draft) : []; }
-function pendingCount() { return draftChanges().length + (hasModeDraft() ? 1 : 0) + (hasIo4Draft() ? 1 : 0); }
 function deviceUnsaved() { return !!client?.alive && !!device?.ready && !!(device.latestEnvelope || device.client.last)?.dirty; }
-function baseBubble() {
-  if (connecting) return { kind: 'info', title: '正在连接…', body: '请在浏览器弹窗里选择 FluxRail。' };
-  if (!device) return { kind: 'info', title: '尚未连接设备', body: '连接后可读取和修改设置。' };
-  if (!client?.alive) return { kind: 'info', title: '已断开连接', body: '重新连接后会读回设备当前设置。' };
-  if (!device.ready || device.revision !== client.revision) return { kind: 'err', title: '需要重新读取设置', body: '读回未完成或设备版本已变化，请重新读取后再编辑。', action: '重新读取设置' };
-  const n = pendingCount();
-  if (n) return { kind: 'warn', title: '有 ' + n + ' 处修改还没应用', body: '点右上角“应用并保存”写入设备，或点“还原修改”放弃。', action: '还原修改' };
-  if (deviceUnsaved()) return { kind: 'warn', title: '设置已应用，还没保存', body: '断电或重启后会丢失。点“应用并保存”写入设备。' };
-  return { kind: 'ok', title: '设置和设备一致', body: '修改后点“应用并保存”写入设备' };
+function bubbleInputs() {
+  const alive = !!client?.alive;
+  return { connecting, hasDevice: !!device, alive, ready: !!device?.ready, revisionMatch: !!device && device.revision === client?.revision,
+    changes: alive && device?.ready ? draftChanges().length : 0, modeDraft: alive && hasModeDraft(), io4Draft: alive && hasIo4Draft(),
+    deviceUnsaved: deviceUnsaved(), drop, canReconnect: reconnectable };
 }
 function renderBubble() {
-  const m = flash ?? baseBubble(), key = JSON.stringify(m);
+  const state = bubbleInputs();
+  // 出错气泡附带恢复动作：会话已断给“重新连接”，读回未完成给“重新读取设置”。
+  const m = flash ? { ...flash, action: flash.kind === 'err' ? recoveryAction(state) : undefined } : bubbleFor(state), key = JSON.stringify(m);
   if (key === lastBubbleKey) return;
   lastBubbleKey = key;
   const bubble = $('bubble'); bubble.dataset.kind = m.kind;
   const title = h('div', { class: 'bt' }, h('span', { class: 'bi' }), h('span', { text: m.title }));
   title.querySelector('.bi').innerHTML = ICON[m.kind]; // 固定的内置SVG，不含设备或用户文本
   bubble.replaceChildren(title, ...(m.body ? [h('div', { class: 'bb', text: m.body })] : []));
-  if (m.action) bubble.append(h('div', { class: 'ba' }, h('button', { type: 'button', id: 'bubble-action', text: m.action, onclick: () => action(readSettings, null) })));
+  if (m.action) bubble.append(h('div', { class: 'ba' }, h('button', { type: 'button', id: 'bubble-action', 'data-action': m.action.id, text: m.action.label, onclick: () => bubbleAction(m.action.id) })));
+}
+function bubbleAction(id) {
+  if (id === 'reconnect') return reconnect();
+  if (id === 'io4') return goIo4();
+  return action(readSettings, null);
+}
+/** 跳到实验页 IO4 区并把焦点放到「应用并保存 IO4 设置」；layout.js 负责切页签和展开分组。 */
+function goIo4() {
+  const target = '#io4-mapping-editor';
+  if (location.hash !== target) location.hash = target; else window.dispatchEvent(new HashChangeEvent('hashchange'));
+  setTimeout(() => { const button = $('io4-mapping-apply'); if (!button) return; button.scrollIntoView?.({ block: 'center' }); button.focus({ preventScroll: true }); }, 60);
 }
 function scheduleLog() {
   // 连续拖动只记最后结果：停手约0.6秒后，与上次记录时的草稿比较，写出“改了什么”。
@@ -154,6 +169,7 @@ function controls() {
   if (!sim.disabled && sim.value === 'device') sim.value = 'demo'; if (sim.disabled) sim.value = 'device';
   for (const item of document.querySelectorAll('#inspector [data-manual]')) item.hidden = sim.value !== 'manual';
   for (const knob of [$('knobL'), $('knobR'), $('slider')]) knob.classList.toggle('manual', manualEnabled());
+  renderBubble(); // IO4 选择等外部草稿变化经 onControlsChange 到这里，气泡随之指向对应按钮（内容不变时不重绘）
 }
 
 // ---------- 实验性功能页的字段 ----------
@@ -284,7 +300,9 @@ $('light-mode').onchange = () => {
   if (value === 'custom') { l.per_key = true; l.mode = 'static'; } else { l.per_key = false; l.mode = value; }
   mark(); renderInspector({ keepFocus: true });
 };
-$('light-brightness').oninput = () => { device.draft.config.lighting.brightness_level = Number($('light-brightness').value); mark(); };
+// 拖动时只刷新数字；松手（change）才写草稿、记一次修改，不在拖动中反复重绘与记历史。
+$('light-brightness').oninput = () => { $('brightness-text').textContent = $('light-brightness').value; };
+$('light-brightness').onchange = () => { device.draft.config.lighting.brightness_level = Number($('light-brightness').value); mark(); };
 
 // ---------- 设备信号（旋钮 / 滑轨指示） ----------
 const sim = { knob: [{ raw: 0, after: 0 }, { raw: 0, after: 0 }], hall: { p: .5 }, t0: performance.now(), last: performance.now() };
@@ -311,30 +329,53 @@ function computeTargets(now) {
 }
 const transforms = new WeakMap();
 function setTransform(node, value) { if (transforms.get(node) !== value) { transforms.set(node, value); node.style.transform = value; } }
+const knobParts = new WeakMap();
 function paintKnob(button, state, target) {
-  const on = !!target?.valid; button.classList.toggle('off', !on);
+  const on = !!target?.valid; if (button.classList.contains('off') === on) button.classList.toggle('off', !on);
   if (!on) return;
   // 位置为累计圈数，不回绕；接近目标时逐帧缓动，转动平滑而不是一格一格地跳。
   for (const key of ['raw', 'after']) { const gap = target[key] - state[key]; state[key] = Math.abs(gap) > 4 ? target[key] : Math.abs(gap) < .0005 ? target[key] : state[key] + gap * .22; }
-  setTransform(button.querySelector('.mn'), 'rotate(' + state.raw * 360 + 'deg)'); setTransform(button.querySelector('.ma'), 'rotate(' + state.after * 360 + 'deg)');
+  let parts = knobParts.get(button); if (!parts) { parts = { mn: button.querySelector('.mn'), ma: button.querySelector('.ma') }; knobParts.set(button, parts); }
+  setTransform(parts.mn, 'rotate(' + state.raw * 360 + 'deg)'); setTransform(parts.ma, 'rotate(' + state.after * 360 + 'deg)');
 }
+// 设备面板节点固定不重建：rAF 每帧复用缓存，不再逐帧 getElementById / querySelector。
+const panel = { knobL: $('knobL'), knobR: $('knobR'), slider: $('slider'), thumb: $('track').querySelector('.thumb'), fill: $('track').querySelector('.fill'), pin: $('track').querySelector('.pin') };
+const setLeft = (node, value) => { if (node.style.left !== value) node.style.left = value; };
 function paintSlider(target) {
-  const slider = $('slider'), on = !!target?.valid; slider.classList.toggle('off', !on);
+  const on = !!target?.valid; if (panel.slider.classList.contains('off') === on) panel.slider.classList.toggle('off', !on);
   if (!on) return;
   for (const [key, source] of [['p', target.p], ['out', target.out]]) { const gap = source - shown.hall[key]; shown.hall[key] = Math.abs(gap) < .0005 ? source : shown.hall[key] + gap * .22; }
-  const thumb = $('track').querySelector('.thumb'), fill = $('track').querySelector('.fill'), pin = $('track').querySelector('.pin');
-  thumb.style.left = clamp01(shown.hall.p) * 100 + '%'; fill.style.width = clamp01(shown.hall.out) * 100 + '%'; pin.style.left = clamp01(shown.hall.out) * 100 + '%';
+  setLeft(panel.thumb, clamp01(shown.hall.p) * 100 + '%'); setLeft(panel.pin, clamp01(shown.hall.out) * 100 + '%');
+  const width = clamp01(shown.hall.out) * 100 + '%'; if (panel.fill.style.width !== width) panel.fill.style.width = width;
+}
+const SENSOR_KEY = { slider: 'hall', knobL: 'knob0', knobR: 'knob1' };
+/** 当前选中传感器的警示（去抖后）；模拟会话、旧固件或未连接时不提示。 */
+function sensorNotice() {
+  if (!client?.alive || client.port.simulated || !device?.ready || !device.hello.capabilities.motion_telemetry) return null;
+  const key = SENSOR_KEY[selection.type]; return key ? sensorWatch.get(key) : null;
 }
 function paintReadout() {
   const nat = $('ro-native'), aft = $('ro-after'); if (!nat) return;
-  const t = targetNow, put = (node, text, none) => { if (node.textContent !== text) node.textContent = text; node.classList.toggle('none', none); };
+  const t = targetNow, put = (node, text, none) => { if (node.textContent !== text) node.textContent = text; if (node.classList.contains('none') !== none) node.classList.toggle('none', none); };
   if (selection.type === 'slider') { const v = t?.hall; if (v?.valid) { put(nat, (v.p * 100).toFixed(1) + '%', false); put(aft, v.out.toFixed(3), false); } else { put(nat, '暂无有效位置', true); put(aft, '暂无有效位置', true); } }
   else { const v = t?.knobs[selection.type === 'knobL' ? 0 : 1]; if (v?.valid) { put(nat, v.raw.toFixed(3) + ' 圈', false); put(aft, v.after.toFixed(3) + ' 圈', false); } else { put(nat, '暂无有效位置', true); put(aft, '暂无有效位置', true); } }
+  // 读数下方用“符号 + 文字”提示传感器问题，不只靠颜色；设备面板本身的视觉不变。
+  const warn = $('ro-warn'); if (!warn) return;
+  const text = sensorNotice(), next = text ? '⚠ 传感器：' + text : '';
+  if (warn.textContent !== next) warn.textContent = next;
+  if (warn.hidden !== !text) warn.hidden = !text;
 }
+// readoutStale：检查器重建或传感器状态变化后，空闲帧也要补画一次读数 / 警示。
+let idlePainted = false, readoutStale = true;
 function frame(now) {
   targetNow = computeTargets(now);
-  paintKnob($('knobL'), shown.knob[0], targetNow?.knobs[0]); paintKnob($('knobR'), shown.knob[1], targetNow?.knobs[1]); paintSlider(targetNow?.hall);
-  paintReadout(); requestAnimationFrame(frame);
+  // 未连接或没有遥测：画一次“熄灭”状态后跳过设备面板绘制，直到再次有数据。
+  if (targetNow || !idlePainted) {
+    paintKnob(panel.knobL, shown.knob[0], targetNow?.knobs[0]); paintKnob(panel.knobR, shown.knob[1], targetNow?.knobs[1]); paintSlider(targetNow?.hall);
+    idlePainted = !targetNow; readoutStale = true;
+  }
+  if (readoutStale) { paintReadout(); readoutStale = !!targetNow; }
+  requestAnimationFrame(frame);
 }
 // 手动测试：只在模拟演示 + “手动测试”下，滚轮转旋钮、拖动滑轨；真实设备只跟随硬件。
 [['knobL', 0], ['knobR', 1]].forEach(([id, index]) => attachManualKnob($(id), { enabled: manualEnabled, rotate: delta => { sim.knob[index].raw += delta; } }));
@@ -370,7 +411,8 @@ function checkRow(id, label, checked, onchange, extra = {}) {
 function readoutBox() {
   return h('div', { class: 'readout', role: 'group', 'aria-label': '设备实时读数' }, h('div', { class: 'two' },
     h('div', {}, h('div', { class: 'nm' }, h('i', { class: 'ldot' }), '原生'), h('div', { class: 'num none', id: 'ro-native', text: '暂无有效位置' })),
-    h('div', {}, h('div', { class: 'nm' }, h('i', { class: 'lbar' }), '灵敏度后'), h('div', { class: 'num none', id: 'ro-after', text: '暂无有效位置' }))));
+    h('div', {}, h('div', { class: 'nm' }, h('i', { class: 'lbar' }), '灵敏度后'), h('div', { class: 'num none', id: 'ro-after', text: '暂无有效位置' }))),
+    h('div', { class: 'sensor-warn', id: 'ro-warn', role: 'status', hidden: true }));
 }
 function gainField(object, key, id, label) {
   const holder = h('div', { class: 'fld' });
@@ -412,7 +454,7 @@ function knobInspector() {
     h('div', {}, element('div', 'SELECTED', 'eyebrow'), element('h2', knobName(index))), readoutBox(),
     checkRow('knob-enabled', '启用旋钮输入', !!knob?.enabled, v => { knob.enabled = v; mark(); }, { 'data-motion': '', ...disabledAttr }),
     checkRow('knob-invert', '反转输出方向', !!knob?.invert, v => { knob.invert = v; mark(); }, { 'data-motion': '', ...disabledAttr }),
-    selectField('knob-axis', '输出轴', [[0, 'X'], [1, 'Y']], knob?.axis ?? index, { 'data-motion': '', ...disabledAttr }),
+    selectField('knob-axis', '输出轴', [[0, 'X'], [1, 'Y']], knob?.axis ?? index, { 'data-motion': '', ...disabledAttr, onchange: event => { if (!knob) return; knob.axis = Number(event.target.value); mark(); } }),
     gainField(knob, 'gain', 'knob-gain-' + (index + 1), '灵敏度'), lockNote(), hero()];
 }
 function sliderInspector() {
@@ -445,7 +487,7 @@ function renderInspector({ keepFocus = false } = {}) {
   const focusId = keepFocus ? document.activeElement?.id : null, box = $('inspector');
   cancelListening(false);
   const content = selection.type === 'key' ? keyInspector() : selection.type === 'slider' ? sliderInspector() : selection.type === 'tpl' ? templateInspector() : knobInspector();
-  box.replaceChildren(...content.filter(Boolean)); paintMascot(); controls();
+  box.replaceChildren(...content.filter(Boolean)); readoutStale = true; paintMascot(); controls();
   if (focusId) $(focusId)?.focus({ preventScroll: true });
 }
 function setBinding(id, action) {
@@ -476,12 +518,17 @@ function renderChips() {
   if (key === chipKey) return; chipKey = key;
   $('chips').replaceChildren(element('span', parts[0], 'chip' + (c ? '' : ' off')), element('span', parts[1], 'chip' + (c ? '' : ' off')), element('span', parts[2], 'chip p' + (c ? '' : ' off')));
 }
+let identityKey = '';
 function renderIdentity() {
-  const hello = device?.hello, dl = $('identity'); dl.replaceChildren();
-  const rows = hello ? [['设备型号', hello.product + ' / ' + hello.board], ['固件 / 协议', hello.firmware_version + ' / CDC v1'], ['唯一序号', hello.serial], ['当前 USB 模式', hello.usb_mode], ['启动模式（设备 RAM）', device.meta?.startup_usb_mode || '此固件未提供'], ['活动模板', device.profiles?.find(p => p.profile_id === device.meta?.active_profile)?.name ?? (device.meta?.active_profile ?? '模块1运行配置')], ['设置修订号', device.revision]]
+  const hello = device?.hello, dl = $('identity');
+  const rows = hello ? [['设备型号', hello.product + ' / ' + hello.board], ['固件 / 协议', hello.firmware_version + ' / CDC v1'], ['唯一序号', hello.serial], ['当前 USB 模式', hello.usb_mode], ['启动模式（设备 RAM）', device.meta?.startup_usb_mode || '此固件未提供'], ['活动模板', device.profiles?.find(p => p.profile_id === device.meta?.active_profile)?.name ?? (device.meta?.active_profile ?? '模块1运行配置')], ['设置修订号', device.revision ?? '读回未完成']]
     : ['设备型号', '固件 / 协议', '唯一序号', '当前 USB 模式', '启动模式（设备 RAM）', '活动模板', '设置修订号'].map(label => [label, '连接后查看']);
-  for (const [label, value] of rows) dl.append(element('dt', label), element('dd', String(value)));
-  $('identity-state').textContent = !hello ? '' : !client?.alive ? '上次读回' : '';
+  // get_status 的可选健康字段（Flash、恢复次数、核心0耗时、传感器故障位）；旧固件没有就不显示。
+  if (hello && client?.alive) rows.push(...statusDiagnostics(device.status));
+  const state = !hello ? '' : !client?.alive ? '上次读回' : '', key = JSON.stringify([rows, state]);
+  if (key === identityKey) return; identityKey = key; // 轮询约10Hz，内容不变时不重建
+  dl.replaceChildren(...rows.flatMap(([label, value]) => [element('dt', label), element('dd', String(value))]));
+  $('identity-state').textContent = state;
 }
 
 // ---------- 状态与读回 ----------
@@ -489,7 +536,8 @@ function renderStatus() {
   // 断开后保留上次配置供辨认，但清除实时按下态，避免旧快照冒充当前设备状态。
   const alive = !!client?.alive;
   $('connection-pill').classList.toggle('on', alive && !!device?.ready);
-  $('connection-state').textContent = connecting ? '连接中' : alive ? (client.port.simulated ? '模拟会话' : device?.ready ? '已连接并完成读回' : '读回未完成') : device?.hello ? '已断开 / 结果待读回' : '未连接';
+  const stateText = connectionStateText({ connecting, alive, simulated: !!client?.port?.simulated, ready: !!device?.ready, drop, hadHello: !!device?.hello });
+  if ($('connection-state').textContent !== stateText) $('connection-state').textContent = stateText;
   if (!alive) { renderPhysical(); renderIdentity(); renderChips(); renderBubble(); controls(); return; }
   if (!device?.ready) { renderIdentity(); renderBubble(); controls(); return; }
   const e = device.latestEnvelope || device.envelope, s = device.status;
@@ -511,7 +559,11 @@ function render() {
 async function action(task, success, failureText = null, returnFocus = null) {
   if (busy) return; const origin = returnFocus ?? document.activeElement; cancelListening(false); if (flash?.kind === 'err') clearFlash(); busy = true; controls();
   try { await task(); if (success) notice(success); }
-  catch (error) { say('err', failureText ?? `${error.code ? error.code + '：' : ''}${error.message}。配置/保存出错需读回核对结果。`); }
+  catch (error) {
+    // 写明错误码与原因；会话已断的出错气泡由 renderBubble 附“重新连接”，读回未完成附“重新读取设置”。
+    const reason = errorReason(error), text = typeof failureText === 'function' ? failureText(error) : failureText;
+    say('err', text ? text.replace(/[。.]?$/, '。') + reason : reason + '。配置/保存出错需读回核对结果。');
+  }
   finally { busy = false; renderStatus(); controls(); if ((returnFocus || document.activeElement === document.body) && origin?.isConnected && !origin.disabled) origin.focus({ preventScroll: true }); }
 }
 function schedulePoll() {
@@ -519,30 +571,96 @@ function schedulePoll() {
   // 状态记录最多600条，先丢最旧，并单独记录丢弃数；不阻塞实时USB输入。
   clearTimeout(pollTimer); pollTimer = setTimeout(async () => {
     if (!client?.alive) return;
-    if (!busy) { const current = device; try { await current.poll(); await pollIntegration(current); if (current !== device) return; renderStatus(); if (recording) { if (records.length === 600) { records.shift(); dropped++; } records.push({ host_time: new Date().toISOString(), revision: client.revision, ...device.status }); $('record-state').textContent = `${records.length}/600条 · 已移除最早记录 ${dropped} 条；主机轮询快照`; controls(); } } catch (error) { say('err', '诊断读回失败：' + error.message, { log: false }); } }
+    if (!busy) {
+      const current = device;
+      try {
+        await current.poll(); await pollIntegration(current); if (current !== device) return;
+        pollResult(true); watchSensors(current); renderStatus();
+        if (recording) { if (records.length === 600) { records.shift(); dropped++; } records.push({ host_time: new Date().toISOString(), revision: client.revision, ...device.status }); $('record-state').textContent = `${records.length}/600条 · 已移除最早记录 ${dropped} 条；主机轮询快照`; controls(); }
+      } catch (error) {
+        if (current !== device || !client?.alive) return; // 会话已断：由 onFault 统一提示，不再叠加诊断错误
+        pollResult(false, error);
+      }
+    }
     schedulePoll();
   }, device?.hello?.capabilities.motion_telemetry ? 100 : 500);
 }
-async function connect(simulated = false) {
+/** 遥测/状态轮询：偶发一次失败不打扰，连续 3 次才报错；恢复后清掉这条错误。 */
+function pollResult(ok, error) {
+  const result = pollOutcome(pollFailures, ok); pollFailures = result.failures;
+  if (result.report) say('err', '诊断读回连续失败。' + errorReason(error) + '。设置未受影响，可点“重新读取设置”或稍后再试。', { source: 'poll' });
+  if (result.recovered && flash?.source === 'poll') { clearFlash(); addHistory('诊断读回已恢复'); renderBubble(); }
+}
+/** 传感器警示去抖后才生效；每次状态变化只记一条历史。 */
+function watchSensors(current) {
+  if (!current.hello?.capabilities.motion_telemetry || client?.port?.simulated) return;
+  const changes = sensorWatch.update(sensorStates(getMotion()));
+  for (const change of changes) addHistory(change.text);
+  if (changes.length) readoutStale = true;
+}
+/** 会话中断：只有收到设备 ACK 后的断开才作为预期结果；ACK 前断连提示结果未知；超时/其他断开写明错误码与原因并附“重新连接”。 */
+function onFault(session, error) {
+  if (client !== session) return;
+  clearTimeout(pollTimer); cancelListening(false);
+  const active = expectedDropActive(expectedDrop) ? expectedDrop : null; expectedDrop = null;
+  if (active?.phase === 'acked') drop = { expected: active.op };
+  else if (active?.phase === 'pending' && error?.code === 'DISCONNECTED') drop = { uncertain: active.op };
+  else drop = { error };
+  if (flash?.kind !== 'ok') clearFlash(); // 保留刚刚的成功提示（例如“重启请求已确认”），淡出后显示断开说明
+  const b = disconnectedBubble(drop, false); addHistory(drop.expected || drop.uncertain ? b.title : '连接中断：' + errorReason(error));
+  renderStatus();
+}
+/** integration.js 在发送前标记 pending、收到 ACK 后标记 acked；op 为 null 表示设备拒绝，取消预期。 */
+function expectDisconnect(op, phase = 'acked') { expectedDrop = op ? { op, phase, until: Date.now() + EXPECTED_DROP_MS } : null; }
+async function connect(simulated = false, reuse = null, expectedSerial = null) {
   connecting = true; renderStatus();
+  let held = false;
   await action(async () => {
     assert(!client?.alive, '已有连接'); let port;
     if (simulated) { const { createDemoPort } = await import('./demo.js'); port = await createDemoPort(); }
+    else if (reuse) port = reuse;
     else { assert(window.isSecureContext && navigator.serial, '请在桌面Chrome/Edge的localhost或HTTPS打开；当前浏览器无Web Serial'); port = await navigator.serial.requestPort(); }
-    client = new SerialClient(port, error => { clearTimeout(pollTimer); cancelListening(false); say('err', '连接失败'); renderStatus(); });
+    const session = new SerialClient(port, error => onFault(session, error)); client = session;
+    expectedDrop = null; drop = null; pollFailures = 0; sensorWatch.reset();
     device = new Device(client); resetModeDraft(device); savedActive = null; history.length = 0; renderHistory();
     importCandidate = null; $('import-file').value = ''; $('import-preview').textContent = '等待当前设备配置读回';
     $('status-data').textContent = '等待当前设备 get_status'; records = []; recording = false; dropped = 0; $('record').textContent = '开始状态记录'; $('record-state').textContent = '最多保留 600 条当前会话记录；超出后移除最早记录。';
-    renderIdentity(); await client.open();
-    try { await device.handshake(); connecting = false; render(); schedulePoll(); } catch (error) { await client.close(); throw error; }
-  }, simulated ? '模拟会话已连接。全部结果仅用于界面/协议软件演示。' : '已完成能力握手和配置读回。编辑只形成网页草稿。', '连接失败');
+    renderIdentity();
+    try { await session.open(); } catch (error) { if (reuse) lastPort = null; throw error; } // 旧端口失效：下次“重新连接”改为让用户重新选择
+    lastSimulated = simulated; lastPort = simulated ? null : port; reconnectable = true;
+    // 初始读回只含只读请求（hello / get_status / 模板读取），设备正忙时可短暂重试；写请求绝不重试。
+    try { await readWithBusyRetry(() => device.handshake(), { alive: () => session.alive }); }
+    catch (error) {
+      // 仍忙：保持连接，气泡给“重新读取设置”，由用户稍后读回；其他错误关闭会话。
+      if (isBusyError(error) && session.alive && device.hello) { held = true; throw error; }
+      await session.close(); throw error;
+    }
+    // 自动重连时核对序号：避免拔掉 A 后同 VID/PID 的 B 被静默接管。
+    if (!simulated && expectedSerial && !serialMatches(expectedSerial, device.hello?.serial)) {
+      const got = device.hello?.serial || '未知';
+      lastPort = null; await session.close();
+      throw new Error('自动重连匹配到另一台设备（' + got + '，原设备 ' + expectedSerial + '），已断开；请手动点击“连接 FluxRail”选择目标设备');
+    }
+    if (!simulated && device.hello?.serial) lastSerial = device.hello.serial;
+    connecting = false; render(); schedulePoll();
+  }, simulated ? '模拟会话已连接。全部结果仅用于界面/协议软件演示。' : '已完成能力握手和配置读回。编辑只形成网页草稿。',
+  () => held ? '已连接，但设备仍在应用或维护。稍候点“重新读取设置”。' : '连接失败。');
   connecting = false; renderStatus();
+}
+/** 气泡“重新连接”：模拟会话重开模拟；真实设备优先用上次授权的串口并核对序号，不匹配则拒绝静默接管。 */
+async function reconnect() {
+  if (client?.alive || busy || connecting) return;
+  if (lastSimulated) return connect(true);
+  let port = null;
+  try { port = pickPort(lastPort, await navigator.serial?.getPorts?.() ?? []); } catch { port = lastPort; }
+  return connect(false, port, port ? lastSerial : null);
 }
 async function disconnect() {
   await action(async () => {
     const parts = [device?.localDirty || hasIo4Draft() || hasModeDraft() ? '未应用的网页修改会丢失。' : '', client?.last?.dirty ? '设备仍在使用未保存的设置，断电或重启后会丢失。' : ''].filter(Boolean);
     if (parts.length && !await confirmChange({ title: '断开连接', description: parts.join('') + '断开不会保存。', confirmLabel: '仍然断开' })) return;
-    clearTimeout(pollTimer); await client.close(); $('connection-state').textContent = '未连接';
+    // 主动断开不经过 onFault；状态文字由 finally 中的 renderStatus 一次写成“已断开”，不闪“未连接”。
+    clearTimeout(pollTimer); drop = null; expectedDrop = null; await client.close();
     say('ok', '已断开；设备RAM变化未自动保存，重连会重新读回。');
   }, null);
 }
@@ -557,11 +675,14 @@ async function readSettings() {
     assert(device === current && client === current.client && client.alive && current.selected === selected, '确认期间连接或模板已变化');
     assert(client.revision === observedRevision, '确认期间修订已变化，请再次读取');
   }
-  await current.refresh(); resetModeDraft(current); render(); notice('设置已重新读取；设备 RAM 中未保存设置仍保留。'); return true;
+  // 用户主动读回只发只读请求；设备忙时同样短暂重试。连接时仍忙而保持的会话，读回成功后才开始轮询。
+  await readWithBusyRetry(() => current.refresh(), { alive: () => current.client.alive });
+  resetModeDraft(current); render(); schedulePoll(); notice('设置已重新读取；设备 RAM 中未保存设置仍保留。'); return true;
 }
 $('apply').onclick = () => action(async () => {
   const current = device, mode = getModeDraft(); say('info', '正在应用并保存，请等待设备确认。', { ms: 0, log: false });
-  if (!current.hello.capabilities.flash_save) { validateTemplateDraft(); await current.apply(); render(); notice('设置已应用并读回；此固件不支持保存。'); return; }
+  const canSave = current.hello.capabilities.flash_save && current.status?.flash_ok !== false;
+  if (!canSave) { assert(!mode, '当前设备不支持 Flash 保存，无法更改启动模式'); validateTemplateDraft(); await current.apply(); render(); notice('设置已应用并读回；此设备当前不支持保存。'); return; }
   await applyAndSave(current, { startupMode: mode, validateDraft: validateTemplateDraft, isCurrent: () => device === current && !hasCalibrationJob(), hasIo4Draft });
   resetModeDraft(current); render(); notice('设置已应用并保存，当前模板和设备保存状态已读回。');
 }, null);
@@ -590,7 +711,7 @@ $('csv').onclick = () => { const columns = ['host_time', 'revision', 'physical_m
 $('uf2-file').onchange = () => action(async () => { const file = $('uf2-file').files[0]; await firmwareUpdate.check(file); notice(file ? 'UF2检查通过，请查看固件更新区的识别与版本比较结果。' : '已清空 UF2 文件选择。'); }, null, 'UF2检查未通过，请查看固件更新区的提示。');
 // 浏览器尽力提示未保存离开；不自动save，不假定beforeunload一定可阻止关闭。
 window.addEventListener('beforeunload', event => { if (device?.localDirty || hasIo4Draft() || hasModeDraft() || client?.last?.dirty) { event.preventDefault(); event.returnValue = ''; } });
-mountIntegration({ getDevice: () => device, getClient: () => client, runAction: action, onControlsChange: controls, refresh: async () => { await device.refresh(); resetModeDraft(device); render(); }, confirm: confirmChange, notice, readSettings, hasModeDraft, calibrationBusy: hasCalibrationJob });
+mountIntegration({ getDevice: () => device, getClient: () => client, runAction: action, onControlsChange: controls, refresh: async () => { await device.refresh(); resetModeDraft(device); render(); }, confirm: confirmChange, notice, readSettings, hasModeDraft, calibrationBusy: hasCalibrationJob, expectDisconnect });
 buildKeys(); renderIdentity(); renderChips(); renderProfiles(); renderHistory(); updateKeys(); renderLight(); renderInspector(); renderBubble(); controls();
 mountModuleNavigation({ onNavigate: () => cancelListening(false) });
 requestAnimationFrame(frame);

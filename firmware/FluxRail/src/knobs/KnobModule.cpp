@@ -45,7 +45,8 @@ void KnobModule::sample(uint8_t id, const Sample &s, PushSink &sink) {
     push_[id].reset(); result.delta_counts = 0; result.valid = false;
     result.quality = Quality::Suspended; ++stats_.paused_samples[id];
   }
-  const bool down = paused(id) ? false : push_[id].sample(s, result.active);
+  // 只有可信的角度增量才能把当前帧判为静止。
+  const bool down = paused(id) ? false : push_[id].sample(s, result.active, result.valid);
   const Frame f = decode(s);
   push_latest_[id] = {s.timestamp_us, s.sequence, revision_, epoch_,
       static_cast<uint8_t>(static_cast<uint8_t>(common::SourceId::P1) + id),

@@ -19,9 +19,9 @@ run_tests支持--core、--tools、--compile-only、--instruction-limit；compile
 
 ## 验证含义
 
-run_tests对5个纯算法/模块.cpp及真实SDK SSI.cpp严格-Wall -Wextra -Werror编译。测试对象在-ffreestanding环境链接原始算法.cpp并由Unicorn执行ARM Thumb指令，结果必须completed并返回0；达到执行上限不是通过。CRC参考是独立多项式长除法、合成24位帧，不证明芯片CRC初始化。
+run_tests以`-Wall -Wextra -Werror`编译5个纯算法/模块单元和使用真实SDK的SSI驱动。ARM模拟另用`ssi_stubs/`编译同一驱动，和原始算法一起由Unicorn执行。每组必须在执行上限内返回0。CRC参考采用独立的多项式长除法，真实芯片CRC及电气行为仍须实测。
 
-13组：CRC/状态/单bit损坏；跨零正反多圈与gain0.5/1/2；CRC/场错误恢复；半圈/速度/时间回绕；小数/滤波守恒/物理活动与配置；PUSH启动/旋转/UP/超时；PUSH坏帧/不一致/缺采/回绕；两轴队列顺序/独立背压/新epoch/丢弃账本；采样节拍/丢周期/独立失败；参数NaN/Inf及整包应用；公共PUSH适配；单传感器长期CRC故障与同轴来源保留；PUSH满队列/暂停遥测一致性。新增测试仅验证对应算法风险，不把合成曲线当真实机械性能。
+Wave 1A 新增回归覆盖双路RX上拉、全1帧CRC拒绝和全零帧解码，两轴独立CS间隔及计时回绕，超时撤CS、SCK空闲和单轴重建，低速正负1 tick及严格半圈边界，短CRC断流后的有符号滤波尾量账本，以及角度不可信时PUSH候选保持长窗口。原有跨零、多圈、灵敏度、场错误恢复、滤波、PUSH、双轴队列及采样调度回归继续执行。
 
 compile_smoke复制模块3和所需公共头文件到隔离Arduino sketch，以正式板配置完整链接；同时校验源文件在构建中未变化、Arduino编译副本与原始源码一致及无项目警告。结果明确production_application=false。生成的UF2是隔离编译产物，没有接正式App/HID运动，不用于上传。
 

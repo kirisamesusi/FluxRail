@@ -96,6 +96,9 @@ bool validateSettings(const Settings &s);
 bool validateCalibration(const Calibration &c);
 // 任务内部结构检查；完整导入必须使用上面的完整校验。
 bool validateCalibrationStructure(const Calibration &c);
+// 结构检查后使用，first < second，两个索引均指向线段起点。
+bool calibrationSegmentsDistinguishable(const Calibration &c, uint8_t first,
+                                       uint8_t second);
 void responses(const Sample &s, const Calibration &c, float out[kChannels]);
 Projection project(const float response[kChannels], const Calibration &c);
 } // namespace hall

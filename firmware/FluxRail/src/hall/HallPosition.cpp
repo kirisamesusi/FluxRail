@@ -2,6 +2,10 @@
 
 namespace fluxrail {
 namespace hall {
+namespace {
+constexpr uint32_t kReversalFollowUs = 3000;
+}
+
 bool HallPosition::apply(const Settings &s, uint32_t revision, uint32_t epoch) {
   if (!validateSettings(s))
     return false;
@@ -81,18 +85,32 @@ Estimate HallPosition::process(const Sample &s) {
   if (fresh) {
     // 首次/重新获磁/长缺采/改配置直接恢复当前绝对关系，没有旧运动补发。
     filtered_mm_ = p.mm;
+    filtered_delta_mm_ = 0;
+    reversal_remaining_us_ = 0;
     activity_anchor_ = p.mm;
     activity_seen_ = false;
   } else {
     // 同一时间戳或重复向量不推进滤波。无硬限速/多次移动确认/中心死区。
-    const float speed =
-        dt ? magnitude(p.mm - last_raw_mm_) * 1000000.0f / dt : 0;
-    const float mix = clamp(speed / settings_.fast_speed_mm_s, 0, 1);
-    const float tau =
-        settings_.quiet_tau_us +
-        mix * (float(settings_.moving_tau_us) - settings_.quiet_tau_us);
-    if (dt)
-      filtered_mm_ += (dt / (dt + tau)) * (p.mm - filtered_mm_);
+    if (dt) {
+      const float raw_delta = p.mm - last_raw_mm_;
+      const float speed = magnitude(raw_delta) * 1000000.0f / dt;
+      const float mix = clamp(speed / settings_.fast_speed_mm_s, 0, 1);
+      float tau = settings_.quiet_tau_us +
+                  mix * (float(settings_.moving_tau_us) - settings_.quiet_tau_us);
+      const float gap = p.mm - filtered_mm_;
+      const float reversal_gate = clamp(3 * calibration_.noise_mm, 0.5f, 15);
+      if (magnitude(raw_delta) > reversal_gate &&
+          raw_delta * filtered_delta_mm_ < 0)
+        reversal_remaining_us_ = kReversalFollowUs;
+      else if (dt >= reversal_remaining_us_ || magnitude(gap) <= reversal_gate)
+        reversal_remaining_us_ = 0;
+      else
+        reversal_remaining_us_ -= dt;
+      if (reversal_remaining_us_ && magnitude(gap) > reversal_gate)
+        tau = settings_.moving_tau_us;
+      filtered_delta_mm_ = (dt / (dt + tau)) * gap;
+      filtered_mm_ += filtered_delta_mm_;
+    }
     // 位移相对累计锚点而非相邻样本；连续微慢移最终仍能标记活动。
     const float threshold = settings_.activity_mm > 3 * calibration_.noise_mm
                                 ? settings_.activity_mm

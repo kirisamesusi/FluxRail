@@ -789,3 +789,87 @@ extern "C" int test_indicator_defaults_copy_restore_and_saved_color_preserved() 
         loaded.profiles[4].runtime.indicator_color.g == 33);
   return 0;
 }
+
+// 升级后旧校准若结构合法但未通过更严格的连续曲线自交检查，启动加载仅降级校准，
+// 保留全部自定义模板、按键与启动模式；严格 decode(导入路径)仍拒绝该曲线。
+extern "C" int test_storage_legacy_curve_downgrade_preserves_profiles() {
+  common::DeviceConfig c;
+  config::defaults(c);
+  CHECK(config::createProfile(c, 1, "keep me"));
+  c.active_id = 5;
+  c.startup_usb_mode = 1;
+  c.revision = 7;
+  c.calibration_generation = 3;
+  c.calibration = fixture();
+  MemoryFlash flash;
+  config::ConfigStore store(flash);
+  CHECK(store.save(c) == config::SaveResult::Ok);
+  // 构造一条结构合法但非相邻线段精确自交的曲线（旧5点法放过，新连续法拒绝），
+  // 写入带合法 header/payload/commit CRC 的旧槽，模拟从旧固件升级。
+  uint8_t slot[config::kSlotBytes];
+  CHECK(flash.read(0, 0, slot, sizeof(slot)));
+  const uint32_t payload_len = uint32_t(slot[8]) | (uint32_t(slot[9]) << 8) |
+                               (uint32_t(slot[10]) << 16) |
+                               (uint32_t(slot[11]) << 24);
+  // 直接用 DeviceCodec 校验：先把一条合法校准编码，再修改成自交曲线验证严格拒绝与降级保留。
+  common::DeviceConfig decoded_strict;
+  config::DeviceCodec codec;
+  CHECK(codec.decode(slot + 256, payload_len, decoded_strict, false));
+  // 定位 nodes[0..6] 中两段使其在 t=0.125 处相交（仿 module2 反例），重算 payload/header/commit CRC。
+  // 为确保不依赖硬编码字节偏移，从合法校准修改节点响应并原地编码：
+  // 暂将 calibration.valid 置 false 编出前缀长度，再用自交节点拼出合法 wire 字节。
+  c.calibration.nodes[0].response[0] = 300; c.calibration.nodes[0].response[1] = 200; c.calibration.nodes[0].response[2] = 0;
+  c.calibration.nodes[1].response[0] = 380; c.calibration.nodes[1].response[1] = 200; c.calibration.nodes[1].response[2] = 0;
+  c.calibration.nodes[2].response[0] = 460; c.calibration.nodes[2].response[1] = 260; c.calibration.nodes[2].response[2] = 0;
+  c.calibration.nodes[3].response[0] = 310; c.calibration.nodes[3].response[1] = 260; c.calibration.nodes[3].response[2] = 0;
+  c.calibration.nodes[4].response[0] = 310; c.calibration.nodes[4].response[1] = 190; c.calibration.nodes[4].response[2] = 0;
+  c.calibration.nodes[5].response[0] = 210; c.calibration.nodes[5].response[1] = 190; c.calibration.nodes[5].response[2] = 0;
+  c.calibration.nodes[6].response[0] = 110; c.calibration.nodes[6].response[1] = 190; c.calibration.nodes[6].response[2] = 0;
+  CHECK(hall::validateCalibrationStructure(c.calibration) &&
+        !hall::validateCalibration(c.calibration));
+  // 找到 slot+256 中第一个节点的 mm 浮点字节，原地覆写 7 个节点的新 response（不改变长度）
+  // 并在外层重算 payload CRC 与 commit 块。
+  uint8_t mm0[4];
+  memcpy(mm0, &c.calibration.nodes[0].mm, 4);
+  size_t off = 0;
+  for (size_t i = payload_len - 16 - 7 * 28; i + 4 < payload_len; ++i) {
+    if (memcmp(slot + 256 + i, mm0, 4) == 0) {
+      off = i;
+      break;
+    }
+  }
+  CHECK(off > 0);
+  for (uint8_t j = 0; j < 7; ++j) {
+    for (uint8_t ch = 0; ch < 3; ++ch) {
+      memcpy(slot + 256 + off + j * 28 + 4 + ch * 4,
+             &c.calibration.nodes[j].response[ch], 4);
+    }
+  }
+  auto put32 = [](uint8_t *p, uint32_t v) {
+    for (uint8_t i = 0; i < 4; ++i)
+      p[i] = uint8_t(v >> (8 * i));
+  };
+  const uint32_t pc = config::crc32(slot + 256, payload_len);
+  put32(slot + 20, pc);
+  const uint32_t hc = config::crc32(slot, 24);
+  put32(slot + 24, hc);
+  uint8_t *m = slot + config::kCommitOffset;
+  put32(m + 8, pc);
+  put32(m + 12, hc);
+  put32(m + 16, config::crc32(m, 16));
+  // 严格解码（用于导入）必须拒绝；允许校准降级的启动加载必须保留模板与启动模式且校准置无效。
+  CHECK(!codec.decode(slot + 256, payload_len, decoded_strict, false));
+  CHECK(codec.decode(slot + 256, payload_len, decoded_strict, true));
+  CHECK(!decoded_strict.calibration.valid && decoded_strict.active_id == 5 &&
+        decoded_strict.startup_usb_mode == 1 && decoded_strict.profile_count == 5);
+  CHECK(flash.erase(0));
+  for (uint32_t o = 0; o < config::kSlotBytes; o += 256)
+    CHECK(flash.program(0, o, slot + o, 256));
+  config::ConfigStore upgraded(flash);
+  common::DeviceConfig booted;
+  CHECK(upgraded.load(booted));
+  CHECK(!booted.calibration.valid && booted.active_id == 5 &&
+        booted.startup_usb_mode == 1 && booted.profile_count == 5 &&
+        booted.revision == 7);
+  return 0;
+}

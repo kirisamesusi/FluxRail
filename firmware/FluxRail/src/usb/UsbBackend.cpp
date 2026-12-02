@@ -184,6 +184,7 @@ void UsbBackend::service(uint32_t now, bool streaming) {
 }
 void UsbBackend::disconnect() {
   if (!mode_) {
+    normalHid().invalidateSnapshots();
     normalHid().requestAbsoluteRestore();
     return;
   }

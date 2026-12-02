@@ -13,12 +13,12 @@ class Element {
   querySelector(tag){return this.querySelectorAll(tag)[0]??null;}
 }
 function documentBoundary(){const d={ids:new Map(),createElement(tag){return new Element(tag,this);},createElementNS(ns,tag){const e=this.createElement(tag);e.namespaceURI=ns;return e;},getElementById(id){return this.ids.get(id);},querySelector(s){return s==='#hall .soft-note'?this.ids.get('hall-note'):this.ids.get(s.slice(1));}};for(const id of ['io4-mode-switch','startup-mode-state','restart-device','io4-editor-mount','hall-note','knobs','input-telemetry','update','experimental-panel','experimental-content','experiment-calibration','hall-data','calibration-state','integration-calibration-content']){const e=d.createElement('div');e.id=id;}d.getElementById('experimental-panel').append(d.getElementById('experimental-content'));d.getElementById('experimental-content').append(d.getElementById('experiment-calibration'));return d;}
-async function fixture(){
+async function fixture(extra={}){
   globalThis.document=documentBoundary();const ui=await import('../src/integration.js?test='+Math.random());const calls=[];
   const snapshot={sample_ready:true,adc_started:true,ssi_started:true,raw_adc:[1,2,3],hall:{valid:true,mm:2,output:.5},calibration:{job_id:9,stage:7,collected:2,required:4},knobs:[{raw_turns:1.25,scaled_turns:2.5,valid:true,axis:0,crc_errors:0},{raw_turns:-1,scaled_turns:-2,valid:true,axis:1,crc_errors:0}],core1_max_service_us:20,calibration_generation:2,running:false,adopting:false};
   const client={alive:true,revision:5,last:{dirty:false},async request(op,p){calls.push([op,p]);return snapshot;}};
   const device={client,ready:true,revision:5,selected:4,localDirty:false,status:{config_ready:true,applying:false,maintenance:'idle'},meta:{startup_usb_mode:'NORMAL_NKRO',active_profile:4},profile:{name:'MULTI K',io4_bindings:Array(12).fill(0)},hello:{capabilities:{usb_cold_switch:true,io4:true,flash_save:true,bootloader_command:true,hall_calibration:true,motion_telemetry:true}},checkWritable(){assert.equal(this.revision,client.revision);assert(!this.localDirty);},async mutate(op,p){this.checkWritable();calls.push([op,p]);if(op==='set_io4_bindings')this.profile={...this.profile,io4_bindings:[...p.bindings]};if(op==='set_active_profile')this.meta.active_profile=p.profile_id;if(op==='set_startup_usb_mode')this.meta.startup_usb_mode=p.mode;}};
-  ui.mountIntegration({getDevice:()=>device,getClient:()=>client,confirm:async()=>({}),notice:()=>{},readSettings:async()=>{device.profile={...device.profile};ui.lockIntegration(device,true);},refresh:async()=>{ui.resetModeDraft(device);ui.lockIntegration(device,true);},onControlsChange:()=>ui.lockIntegration(device),runAction:async task=>{ui.lockIntegration(device,true);try{await task();}finally{ui.lockIntegration(device,false);}}});ui.lockIntegration(device);
+  ui.mountIntegration({getDevice:()=>device,getClient:()=>client,confirm:async()=>({}),notice:()=>{},readSettings:async()=>{device.profile={...device.profile};ui.lockIntegration(device,true);},refresh:async()=>{ui.resetModeDraft(device);ui.lockIntegration(device,true);},onControlsChange:()=>ui.lockIntegration(device),runAction:async task=>{ui.lockIntegration(device,true);try{await task();}finally{ui.lockIntegration(device,false);}},...extra});ui.lockIntegration(device);
   const button=text=>[...document.ids.values()].flatMap(e=>e.querySelectorAll('button')).find(e=>e.textContent===text);
   return {ui,device,client,calls,button};
 }
@@ -34,3 +34,45 @@ test('IO4外部revision冲突保留旧草稿并拒绝写入，明确读回后重
 
 test('IO4 独立挂载；旋钮/滑轨遥测只经 getMotion 交给首页设备面板',async()=>{await fixture();assert.equal(document.getElementById('io4-mapping-editor').parent.id,'io4-editor-mount');assert.equal(document.getElementById('knob-telemetry'),undefined);});
 test('UF2 按实际升级能力启用；维护期间校准不允许写入',async()=>{const f=await fixture();f.device.hello.capabilities.hall_calibration=false;f.ui.lockIntegration(f.device);assert(!f.button('进入 UF2 下载模式').disabled);assert(f.button('开始空场校准').disabled);f.device.hello.capabilities.bootloader_command=false;f.ui.lockIntegration(f.device);assert(f.button('进入 UF2 下载模式').disabled);f.device.hello.capabilities.hall_calibration=true;f.device.status.maintenance='saving';f.ui.lockIntegration(f.device);assert(f.button('开始空场校准').disabled);});
+
+test('确认重启后标记预期断开：ACK 前断开不报错，设备拒绝则取消标记并报错',async()=>{
+  const marks=[];const f=await fixture({expectDisconnect:op=>marks.push(op)});
+  f.client.request=async op=>{f.calls.push([op]);f.client.alive=false;throw Object.assign(new Error('串口已断开'),{code:'DISCONNECTED'});};
+  await document.getElementById('restart-device').onclick();
+  assert.deepEqual(marks,['reboot_to_saved_mode']);assert.deepEqual(f.calls.map(c=>c[0]),['reboot_to_saved_mode']);
+  const g=await fixture({expectDisconnect:op=>marks.push(op)});marks.length=0;
+  g.client.request=async()=>{throw Object.assign(new Error('设备正忙'),{code:'BUSY'});};
+  await assert.rejects(document.getElementById('restart-device').onclick(),/设备正忙/);
+  assert.deepEqual(marks,['reboot_to_saved_mode',null]);assert(g.client.alive);
+});
+test('进入 UF2：取消确认不标记预期断开，确认后按 pending→acked 推进；ACK 前超时取消预期并报错',async()=>{
+  const marks=[],notes=[];let answer=false;
+  const f=await fixture({expectDisconnect:(op,phase)=>marks.push(op?[op,phase]:null),notice:text=>notes.push(text),confirm:async()=>answer});
+  await document.getElementById('integration-bootloader').onclick();assert.deepEqual(marks,[]);assert.equal(f.calls.length,0);
+  answer={};await document.getElementById('integration-bootloader').onclick();
+  assert.deepEqual(marks,[['enter_bootloader','pending'],['enter_bootloader','acked']]);assert.match(notes.at(-1),/下载模式/);
+  const t=await fixture({expectDisconnect:(op,phase)=>marks.push(op?[op,phase]:null)});marks.length=0;
+  t.client.request=async()=>{t.client.alive=false;throw Object.assign(new Error('结果未知'),{code:'TIMEOUT'});};
+  await assert.rejects(document.getElementById('integration-bootloader').onclick(),/结果未知/);
+  assert.deepEqual(marks,[['enter_bootloader','pending'],null]);
+});
+test('校准运行中 status.applying=true 时放行当前阶段步骤与取消，仍锁定开始与普通配置',async()=>{
+  const f=await fixture();
+  f.client.request=async()=>({sample_ready:true,running:true,adopting:false,calibration:{stage:2,next_reference:0,job_id:7,collected:0,required:128,nodes:0}});
+  await f.ui.pollIntegration(f.device);
+  f.device.status.applying=true;f.ui.lockIntegration(f.device);
+  assert(f.button('开始空场校准').disabled);
+  assert(!f.button('采集 H1 参考').disabled);
+  assert(f.button('采集 H2 参考').disabled);
+  assert(!f.button('取消校准，保留旧记录').disabled);
+});
+test('flash_save=false 或 flash_ok=false 时禁用启动模式开关与 IO4 映射编辑',async()=>{
+  const f=await fixture();
+  f.device.hello.capabilities.flash_save=false;f.ui.lockIntegration(f.device);
+  assert(document.getElementById('io4-mode-switch').disabled);
+  assert(document.getElementById('io4-binding-0').disabled);
+  assert(document.getElementById('io4-mapping-apply').disabled);
+  f.device.hello.capabilities.flash_save=true;f.device.status.flash_ok=false;f.ui.lockIntegration(f.device);
+  assert(document.getElementById('io4-mode-switch').disabled);
+  assert(document.getElementById('io4-binding-0').disabled);
+});

@@ -15,9 +15,12 @@ bool KnobMotion::apply(const Settings &s, uint32_t revision) {
   sampled_ = valid_seen_ = false;
   return true;
 }
-void KnobMotion::resetReference() {
+void KnobMotion::discardFilterTail() {
   stats_.filter_discarded_ticks += filter_tail_;
   filter_tail_ = 0;
+}
+void KnobMotion::resetReference() {
+  discardFilterTail();
   reference_ = active_ = false;
   activity_anchor_ = total_ticks_;
 }
@@ -39,11 +42,17 @@ Motion KnobMotion::sample(const Sample &s, uint8_t id, uint32_t epoch) {
   const Frame f = decode(s);
   out.raw_angle = f.angle; out.field_status = f.status; out.quality = f.quality;
   if (!f.crc_ok) {
-    if (f.quality == Quality::CrcError) ++stats_.crc_errors;
-    else { ++stats_.transport_errors; resetReference(); }
-    // CRC错但短间隔可保留参考；一旦超长仍立即重置，滤波尾量也不延后回放。
-    if (reference_ && s.timestamp_us - last_valid_us_ > settings_.max_gap_us)
+    if (f.quality == Quality::CrcError) {
+      ++stats_.crc_errors;
+      // 短间隔保留角度参考，旧尾量在CRC错误帧即清算。
+      if (reference_ && s.timestamp_us - last_valid_us_ > settings_.max_gap_us)
+        resetReference();
+      else
+        discardFilterTail();
+    } else {
+      ++stats_.transport_errors;
       resetReference();
+    }
   } else if (!f.field_ok) {
     if ((f.status & 3) == 1) ++stats_.strong_field;
     if ((f.status & 3) == 2) ++stats_.weak_field;
@@ -63,7 +72,7 @@ Motion KnobMotion::sample(const Sample &s, uint8_t id, uint32_t epoch) {
       // 此处拒绝整段运动并记原因，不裁剪成一个较小的HID增量。
       if (!dt || dt > settings_.max_gap_us) {
         ++stats_.gaps; resetReference(); out.quality = Quality::Gap;
-      } else if (limit >= 8192 || delta == -8192 || absolute(delta) > limit) {
+      } else if (limit >= 8192 || delta == -8192 || absolute(delta) > limit + 1.0) {
         ++stats_.ambiguous; resetReference(); out.quality = Quality::Ambiguous;
       } else if ((delta > 0 && total_ticks_ > INT64_MAX - delta) ||
                  (delta < 0 && total_ticks_ < INT64_MIN - delta)) {

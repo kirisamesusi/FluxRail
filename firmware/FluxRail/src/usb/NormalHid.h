@@ -35,6 +35,12 @@ public:
   void requestAbsoluteRestore() {
     absolute_restore_pending_.store(true, std::memory_order_release);
   }
+  // 断连或挂起时作废控制读快照，防止状态重建前 GET_REPORT 返回挂起前旧按键。
+  void invalidateSnapshots() {
+    keyboard_snapshot_valid_.store(false, std::memory_order_release);
+    relative_snapshot_valid_.store(false, std::memory_order_release);
+    absolute_snapshot_valid_.store(false, std::memory_order_release);
+  }
   void service(bool streaming);
   void reportCompleted(uint8_t instance, uint16_t bytes);
   void reportFailed(uint8_t instance);
@@ -62,6 +68,9 @@ private:
   uint8_t buttons_ = 0, host_leds_ = 0;
   uint16_t absolute_x_ = kAbsoluteAxisCenter, absolute_y_ = kAbsoluteAxisCenter;
   bool initialized_ = false, absolute_mode_ = false, absolute_submitted_ = false;
+  std::atomic<bool> keyboard_snapshot_valid_{false};
+  std::atomic<bool> relative_snapshot_valid_{false};
+  std::atomic<bool> absolute_snapshot_valid_{false};
   std::atomic<bool> absolute_restore_pending_{false};
   std::atomic<bool> faulted_{false};
   HidStats stats_{};

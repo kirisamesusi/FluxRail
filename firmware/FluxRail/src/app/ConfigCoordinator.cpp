@@ -4,6 +4,9 @@
 
 namespace fluxrail {
 namespace app {
+namespace {
+constexpr uint32_t kRetryTimeoutUs = 200000, kRollbackOutputWaitUs = 100000;
+}
 bool ConfigCoordinator::start(const common::RuntimeConfig &c, uint32_t now,
                               bool replace_in_flight) {
   if ((busy() && !replace_in_flight) || !keyboard::validConfig(c.keyboard) ||
@@ -11,13 +14,36 @@ bool ConfigCoordinator::start(const common::RuntimeConfig &c, uint32_t now,
       c.scan.press_debounce_us > 20000 || c.scan.release_debounce_us > 20000)
     return false;
   maintenance_ = false;
+  rejected_ = rollback_ = outputs_deferred_ = false;
   requested_ = c;
   start_us_ = now;
+  timeout_us_ = board::kConfigTimeoutUs;
   ++epoch_;
   if (epoch_ == 0)
     ++epoch_; // 0保留为未启动/无故障标记。
   phase_ = ApplyPhase::QueuePause;
   return true;
+}
+bool ConfigCoordinator::retry(uint32_t now) {
+  if (!failed() || rejected_ || !start(requested_, now))
+    return false;
+  timeout_us_ = kRetryTimeoutUs;
+  return true;
+}
+bool ConfigCoordinator::startRollback(const common::RuntimeConfig &c,
+                                      uint32_t now) {
+  if (!start(c, now))
+    return false;
+  rollback_ = true;
+  return true;
+}
+void ConfigCoordinator::fail(bool rejected) {
+  if (!busy())
+    return;
+  phase_ = ApplyPhase::Failed;
+  rejected_ = rejected;
+  if (rejected)
+    ++stats_.rejected;
 }
 bool ConfigCoordinator::startMaintenance(const common::RuntimeConfig &c,
                                          uint32_t now) {
@@ -36,11 +62,12 @@ bool ConfigCoordinator::finishMaintenance(uint32_t now) {
   phase_ = ApplyPhase::Restore;
   return true;
 }
-void ConfigCoordinator::service(uint32_t now, keyboard::ActionSink &sink) {
+void ConfigCoordinator::service(uint32_t now, keyboard::ActionSink &sink,
+                                bool profile_ready, bool outputs_required) {
   if (!busy())
     return;
-  if (now - start_us_ > board::kConfigTimeoutUs) {
-    phase_ = ApplyPhase::Failed;
+  if (now - start_us_ >= timeout_us_) {
+    fail(false);
     ++stats_.timeouts;
     return;
   }
@@ -51,11 +78,27 @@ void ConfigCoordinator::service(uint32_t now, keyboard::ActionSink &sink) {
     const realtime::ConfigCommand command{
         pause ? realtime::ControlOp::PauseApply : realtime::ControlOp::Resume,
         requested_, epoch_, acquisition_};
+    // Drain obsolete acknowledgments while waiting for room in the command
+    // queue. A Core1 backpressure cycle must not require a new epoch to break.
+    common::InputSnapshot stale;
+    if (bridge_.config.replies.tryPop(stale))
+      ++stats_.stale_replies;
     if (bridge_.config.commands.tryPush(command))
       phase_ = pause ? ApplyPhase::WaitPause : ApplyPhase::WaitResume;
     return;
   }
   if (phase_ == ApplyPhase::Restore) {
+    if (!maintenance_ &&
+        (!outputs_required ||
+         (rollback_ && now - restore_us_ >= kRollbackOutputWaitUs))) {
+      // Core1 can resume the confirmed configuration even if USB is wedged.
+      // App keeps HID streaming gated until a fresh USB recovery handshake.
+      outputs_deferred_ = outputs_required;
+      phase_ = ApplyPhase::QueueResume;
+      return;
+    }
+    if (!profile_ready)
+      return;
     bool restored = false;
     if (sink.usesPhysical()) {
       if (physical_step_ == 1 && sink.tryPhysicalState(0))
@@ -81,8 +124,7 @@ void ConfigCoordinator::service(uint32_t now, keyboard::ActionSink &sink) {
     return;
   }
   if (!reply.ok) {
-    phase_ = ApplyPhase::Failed;
-    ++stats_.rejected;
+    fail(true);
     return;
   }
   if (phase_ == ApplyPhase::WaitPause) {
@@ -93,11 +135,11 @@ void ConfigCoordinator::service(uint32_t now, keyboard::ActionSink &sink) {
     pause_mask_ = reply.physical_mask;
     if (!mapper_.reset(requested_.keyboard, requested_.revision,
                        maintenance_ ? 0 : reply.physical_mask)) {
-      phase_ = ApplyPhase::Failed;
-      ++stats_.rejected;
+      fail(true);
       return;
     }
     physical_step_ = 1;
+    restore_us_ = now;
     phase_ = ApplyPhase::Restore;
   } else if (phase_ == ApplyPhase::WaitResume) {
     applied_ = requested_;

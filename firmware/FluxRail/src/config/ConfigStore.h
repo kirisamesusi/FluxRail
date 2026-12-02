@@ -11,6 +11,7 @@ static_assert(kSlotOffset[0] % 4096 == 0 && kSlotOffset[1] % 4096 == 0 &&
 class FlashDevice {
 public:
   virtual bool available() const = 0;
+  virtual uint32_t flashBytes() const { return 0; }
   virtual bool read(uint8_t slot, uint32_t offset, uint8_t *data,
                     uint32_t length) = 0;
   virtual bool erase(uint8_t slot) = 0;
@@ -38,7 +39,9 @@ public:
   uint8_t savedMode() const { return saved_mode_; }
   uint32_t generation() const { return generation_; }
   uint8_t validSlots() const { return valid_slots_; }
-  bool available() const { return flash_.available(); }
+  bool available() const { return flashOk(); }
+  bool flashOk() const { return flash_.available(); }
+  uint32_t flashBytes() const { return flash_.flashBytes(); }
 
 private:
   FlashDevice &flash_;
@@ -48,7 +51,8 @@ private:
   uint32_t generation_ = 0, saved_revision_ = 0;
   int8_t active_slot_ = -1;
   uint8_t valid_slots_ = 0, saved_mode_ = 0;
-  bool readSlot(uint8_t slot, uint32_t &generation, common::DeviceConfig &out);
+  bool readSlot(uint8_t slot, uint32_t &generation, common::DeviceConfig &out,
+                bool allow_calibration_downgrade = false);
 };
 } // namespace config
 } // namespace fluxrail

@@ -20,6 +20,7 @@ public:
 private:
   void configure(uint8_t knob_id);
   uint32_t clock_hz_ = 2000000;
+  uint32_t last_cs_high_us_[kKnobCount]{};
   bool begun_ = false, needs_init_[kKnobCount]{};
   SsiStats stats_{};
 };

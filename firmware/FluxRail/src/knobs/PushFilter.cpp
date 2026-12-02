@@ -7,7 +7,7 @@ void PushFilter::reset() {
   if (down_) ++stats_.releases;
   down_ = armed_ = low_seen_ = candidate_ = releasing_ = mismatch_ = sampled_ = false;
 }
-bool PushFilter::sample(const Sample &s, bool rotating) {
+bool PushFilter::sample(const Sample &s, bool rotating, bool rotation_known) {
   const bool gap = sampled_ && (s.timestamp_us - last_sample_us_ > settings_.max_sample_gap_us ||
                                s.sequence != last_sequence_ + 1);
   if (gap) { if (down_) ++stats_.quality_releases; reset(); }
@@ -48,11 +48,11 @@ bool PushFilter::sample(const Sample &s, bool rotating) {
     } else releasing_ = false;
   } else if (high) {
     if (!candidate_) {
-      candidate_ = true; candidate_since_ = now; candidate_rotating_ = rotating;
+      candidate_ = true; candidate_since_ = now; candidate_needs_long_press_ = false;
     }
-    // 期间曾旋转便保留更长确认门槛，避免短暂静止提前接受旋转诱发的脉冲。
-    candidate_rotating_ = candidate_rotating_ || rotating;
-    const uint32_t threshold = candidate_rotating_ ? settings_.rotating_press_us : settings_.press_us;
+    // 候选期间曾旋转或失去可信角度，即使随后静止也保留较长确认门槛。
+    candidate_needs_long_press_ |= rotating || !rotation_known;
+    const uint32_t threshold = candidate_needs_long_press_ ? settings_.rotating_press_us : settings_.press_us;
     if (now - candidate_since_ >= threshold) {
       ++stats_.presses; down_ = true; candidate_ = false; held_since_ = now;
     }

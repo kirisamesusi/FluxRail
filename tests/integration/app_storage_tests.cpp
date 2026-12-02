@@ -244,8 +244,15 @@ uint32_t frames = 0;
 }
 namespace fluxrail {
 namespace config {
+void FlashRp2040::probeCapacity() {
+  if (!probed_) {
+    capacity_bytes_ = app_flash && app_flash->available() ? 0x400000u : 0;
+    probed_ = true;
+  }
+}
 bool FlashRp2040::available() const {
-  return app_flash && app_flash->available();
+  return probed_ && capacity_bytes_ >= 0x400000u &&
+         app_flash && app_flash->available();
 }
 bool FlashRp2040::read(uint8_t s, uint32_t o, uint8_t *d, uint32_t n) {
   return app_flash->read(s, o, d, n);

@@ -4,6 +4,11 @@
 #include "RuntimeCodec.h"
 namespace fluxrail {
 namespace protocol {
+struct RoutingDiagnostics {
+  uint8_t owners[2]{};
+  uint32_t switches[2]{}, queue_full = 0, hall_superseded = 0;
+  double discarded[2]{}, discarded_abs[2]{};
+};
 class ConfigHost {
 public:
   virtual const common::RuntimeConfig &appliedConfig() const = 0;
@@ -21,6 +26,12 @@ public:
   }
   virtual uint32_t savedRevision() const { return 0; }
   virtual bool flashAvailable() const { return false; }
+  virtual uint32_t flashBytes() const { return 0; }
+  virtual bool flashOk() const { return flashAvailable(); }
+  virtual uint32_t appRecoveries() const { return 0; }
+  virtual uint32_t core0MaxUs() const { return 0; }
+  virtual uint8_t sensorFaultMask() const { return 0; }
+  virtual RoutingDiagnostics routingDiagnostics() const { return {}; }
   virtual uint8_t validSlots() const { return 0; }
   virtual bool save(uint32_t) { return false; }
   virtual bool saving() const { return false; }
@@ -63,12 +74,13 @@ public:
 };
 struct ProtocolStats {
   uint32_t requests = 0, rejected = 0, overlong_lines = 0, session_resets = 0,
-           apply_timeouts = 0;
+           apply_timeouts = 0, tx_timeouts = 0;
 };
 class ConfigProtocol {
 public:
   static constexpr uint16_t kMaxLine = 4096;
   static constexpr uint32_t kApplyTimeoutUs = 3000000;
+  static constexpr uint32_t kTxTimeoutUs = 3000000;
   void service(uint32_t now_us, CdcPort &port, ConfigHost &host);
   const ProtocolStats &stats() const { return stats_; }
 
@@ -77,6 +89,8 @@ private:
   Json json_;
   uint16_t rx_size_ = 0, tx_size_ = 0, tx_sent_ = 0;
   uint32_t id_ = 0, pending_revision_ = 0, apply_started_us_ = 0;
+  uint32_t tx_progress_us_ = 0;
+  bool tx_needs_delimiter_ = false;
   bool online_ = false, dropping_ = false, pending_ = false;
   ProtocolStats stats_{};
   bool pending_save_ = false, pending_device_ = false;

@@ -57,12 +57,14 @@ export function mountIo4Editor(context){
       base=Array.isArray(d?.profile?.io4_bindings)&&d.profile.io4_bindings.length===12?[...d.profile.io4_bindings]:null;
       selectors.forEach((s,i)=>{s.value=base?.[i]??0;readback[i].textContent=base?'设备已读回：'+io4Functions[base[i]]:'设备尚未读回';});
     }
-    const writable=!!(base&&d?.client?.alive&&d.ready&&matches(d)&&d.status.config_ready&&!d.status.applying&&d.status.maintenance==='idle'&&!d.localDirty&&!busy&&d.hello.capabilities.io4&&!context.hasModeDraft?.()&&!context.calibrationBusy?.());
-    selectors.forEach(s=>s.disabled=!writable);apply.disabled=!writable||!d?.hello?.capabilities.flash_save;
+    const canSave=!!(d?.hello?.capabilities.flash_save&&d?.status?.flash_ok!==false);
+    const writable=!!(base&&d?.client?.alive&&d.ready&&matches(d)&&d.status.config_ready&&!d.status.applying&&d.status.maintenance==='idle'&&!d.localDirty&&!busy&&d.hello.capabilities.io4&&canSave&&!context.hasModeDraft?.()&&!context.calibrationBusy?.());
+    selectors.forEach(s=>s.disabled=!writable);apply.disabled=!writable;
     refresh.disabled=!d?.client?.alive||busy;
     identity.textContent=base?'编辑模板：'+(d.profile.name||'ID '+d.selected)+'（ID '+d.selected+'） · '+(d.selected===d.meta?.active_profile?'当前活动模板':'尚未激活，IO4仍使用活动模板 ID '+d.meta?.active_profile):'等待设备模板';
     status();
     if(base&&d?.revision!==d?.client?.revision)message.textContent='设备revision已变化，旧草稿禁止写入；请读回映射后重新编辑。';
+    else if(base&&d?.client?.alive&&!canSave)message.textContent='当前设备不支持 Flash 保存，IO4 映射与启动模式无法持久化，仅供查看。';
     else if(d?.localDirty)message.textContent='普通设置还有网页草稿，请先应用或读回，再编辑IO4映射。';
     else if(base&&!d?.client?.alive)message.textContent='设备已断开，映射仅供查看；重连读回后才能应用。';
   }

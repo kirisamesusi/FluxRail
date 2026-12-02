@@ -74,7 +74,7 @@ struct MotionStats {
   uint32_t strong_field = 0, weak_field = 0, reserved_field = 0, loss_of_track = 0;
   uint32_t reacquire = 0, ambiguous = 0, gaps = 0, sequence_gaps = 0;
   uint32_t max_interval_us = 0, max_valid_gap_us = 0, deadline_misses = 0;
-  double filter_discarded_ticks = 0; // 参考重建明确丢弃的滤波尾量，可正可负。
+  double filter_discarded_ticks = 0; // CRC错误或参考重建丢弃的滤波尾量，可正可负。
 };
 struct PushStats {
   uint32_t presses = 0, releases = 0, rejected_candidates = 0;

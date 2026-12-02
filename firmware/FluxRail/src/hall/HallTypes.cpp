@@ -18,6 +18,104 @@ float squareRoot(float x) {
 static bool between(float v, float lo, float hi) {
   return isfinite(v) && v >= lo && v <= hi;
 }
+namespace {
+constexpr float kAmbiguityGapMm = 2.0f;
+constexpr float kAmbiguityFloor2 = 25.0f;
+
+float noiseEnergy(const Node &node) {
+  float energy = 0;
+  for (float sigma : node.noise)
+    energy += sigma * sigma;
+  return energy;
+}
+
+float segmentNoiseEnergy(const Calibration &c, uint8_t segment) {
+  const float a = noiseEnergy(c.nodes[segment]);
+  const float b = noiseEnergy(c.nodes[segment + 1]);
+  return a > b ? a : b;
+}
+
+float ambiguityThreshold2(float a_noise2, float b_noise2) {
+  const float three_sigma2 = 9.0f * (a_noise2 + b_noise2);
+  return three_sigma2 > kAmbiguityFloor2 ? three_sigma2 : kAmbiguityFloor2;
+}
+
+struct ResponseVector {
+  float x, y, z;
+  ResponseVector operator-(const ResponseVector &b) const {
+    return {x - b.x, y - b.y, z - b.z};
+  }
+  ResponseVector operator*(float s) const { return {x * s, y * s, z * s}; }
+  float dot(const ResponseVector &b) const { return x * b.x + y * b.y + z * b.z; }
+  ResponseVector cross(const ResponseVector &b) const {
+    return {y * b.z - z * b.y, z * b.x - x * b.z, x * b.y - y * b.x};
+  }
+};
+
+ResponseVector asVector(const Node &node) {
+  return {node.response[0], node.response[1], node.response[2]};
+}
+
+float pointSegmentDistance2(ResponseVector offset, ResponseVector delta) {
+  const float length2 = delta.dot(delta);
+  const float t = length2 > 0 ? clamp(offset.dot(delta) / length2, 0, 1) : 0;
+  const ResponseVector error = offset - delta * t;
+  return error.dot(error);
+}
+
+float segmentDistance2(ResponseVector a0, ResponseVector a1,
+                       ResponseVector b0, ResponseVector b1) {
+  const ResponseVector a = a1 - a0, b = b1 - b0, offset = b0 - a0;
+  const ResponseVector normal = a.cross(b);
+  const float normal2 = normal.dot(normal);
+  // 内部最小值在两条无限直线的公垂线上，否则至少有一个点位于端点。
+  if (normal2 > 0) {
+    const float t = offset.cross(b).dot(normal);
+    const float u = offset.cross(a).dot(normal);
+    if (t >= 0 && t <= normal2 && u >= 0 && u <= normal2) {
+      const float height = offset.dot(normal);
+      return (height / normal2) * height;
+    }
+  }
+  const float edges[] = {pointSegmentDistance2(a0 - b0, b),
+                         pointSegmentDistance2(a1 - b0, b),
+                         pointSegmentDistance2(b0 - a0, a),
+                         pointSegmentDistance2(b1 - a0, a)};
+  float nearest = edges[0];
+  for (float d2 : edges)
+    if (d2 < nearest)
+      nearest = d2;
+  return nearest;
+}
+
+float adjacentDistance2(const Node &a, const Node &joint, const Node &b) {
+  const float left_mm = joint.mm - a.mm, right_mm = b.mm - joint.mm;
+  if (left_mm + right_mm <= kAmbiguityGapMm)
+    return 1e30f;
+  const ResponseVector left = (asVector(a) - asVector(joint)) * (1 / left_mm);
+  const ResponseVector right = (asVector(b) - asVector(joint)) * (1 / right_mm);
+  // 共用端点的响应差为零。相隔超过 2mm 的点对向端点同比缩放，
+  // 距离只会缩小，因此只需求物理间距恰为 2mm 的边界上的最小值。
+  const float lo = clamp(kAmbiguityGapMm - right_mm, 0, left_mm);
+  const float hi = clamp(kAmbiguityGapMm, 0, left_mm);
+  const ResponseVector from = left * lo - right * (kAmbiguityGapMm - lo);
+  const ResponseVector to = left * hi - right * (kAmbiguityGapMm - hi);
+  return pointSegmentDistance2(from * -1, to - from);
+}
+} // namespace
+
+bool calibrationSegmentsDistinguishable(const Calibration &c, uint8_t first,
+                                       uint8_t second) {
+  const Node &a = c.nodes[first], &b = c.nodes[first + 1];
+  const Node &d = c.nodes[second], &e = c.nodes[second + 1];
+  const float distance2 =
+      second == first + 1 ? adjacentDistance2(a, b, e)
+                          : segmentDistance2(asVector(a), asVector(b),
+                                             asVector(d), asVector(e));
+  return distance2 > ambiguityThreshold2(segmentNoiseEnergy(c, first),
+                                         segmentNoiseEnergy(c, second));
+}
+
 bool validateSettings(const Settings &s) {
   return between(s.center_gain, 0.1f, 8) && between(s.range_min, 0, 1) &&
          between(s.range_max, 0, 1) && s.range_min < s.range_max &&
@@ -40,8 +138,8 @@ Projection project(const float r[kChannels], const Calibration &c) {
     best.ambiguous = true;
     return best;
   }
-  float distances[kMaxNodes]{};
-  float positions[kMaxNodes]{};
+  float distances[kMaxNodes - 1];
+  float positions[kMaxNodes - 1];
   // 最多16段，每段常量工作量。不对绝对坐标求差值或积分。
   for (uint8_t j = 0; j + 1 < c.node_count; ++j) {
     const Node &a = c.nodes[j], &b = c.nodes[j + 1];
@@ -63,12 +161,15 @@ Projection project(const float r[kChannels], const Calibration &c) {
     if (d2 < best.distance2)
       best = {positions[j], d2, t, j, false};
   }
-  // 非邻段出现近似同一响应且对应mm明显不同，禁止用上次位置猜一条分支。
-  // 邻段在共用节点附近的同一位置不属于歧义。
+  // 两个相距明显的投影残差若只差一个噪声量级，无法可靠选择分支。
+  const float best_noise2 = segmentNoiseEnergy(c, best.segment);
   for (uint8_t j = 0; j + 1 < c.node_count; ++j) {
-    if (magnitude(positions[j] - best.mm) > 2.0f &&
-        distances[j] <= best.distance2 + 25.0f)
+    if (magnitude(positions[j] - best.mm) > kAmbiguityGapMm &&
+        distances[j] <= best.distance2 +
+                            ambiguityThreshold2(best_noise2, segmentNoiseEnergy(c, j))) {
       best.ambiguous = true;
+      break;
+    }
   }
   return best;
 }
@@ -137,18 +238,11 @@ bool validateCalibrationStructure(const Calibration &c) {
 bool validateCalibration(const Calibration &c) {
   if (!validateCalibrationStructure(c))
     return false;
-  // 采样每段0/25/50/75/100%，拒绝明显自交/不可辨识表。
-  // 这只是有限检查，不是对连续真实磁场的可辨识性证明；实板仍需完整扫描。
+  // 验证整条折线的段对；实际磁场在标签间仍需由扫轨验证。
   for (uint8_t j = 0; j + 1 < c.node_count; ++j)
-    for (uint8_t t = 0; t <= 4; ++t) {
-      float r[kChannels]{};
-      for (uint8_t i = 0; i < kChannels; ++i)
-        r[i] =
-            c.nodes[j].response[i] +
-            (t * 0.25f) * (c.nodes[j + 1].response[i] - c.nodes[j].response[i]);
-      if (project(r, c).ambiguous)
+    for (uint8_t k = j + 1; k + 1 < c.node_count; ++k)
+      if (!calibrationSegmentsDistinguishable(c, j, k))
         return false;
-    }
   return true;
 }
 } // namespace hall

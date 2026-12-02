@@ -3,22 +3,43 @@
 
 namespace fluxrail {
 namespace hall {
+namespace {
+constexpr int32_t kJobTimeoutUs = 180000000;
+constexpr uint32_t kMaxSampleGapUs = 10000;
+constexpr uint8_t kSweepBadFrameLimit = 3;
+constexpr uint8_t kMapBatchesPerSegment = 5;
+
+bool before(uint32_t timestamp, uint32_t reference) {
+  return static_cast<int32_t>(timestamp - reference) < 0;
+}
+} // namespace
+
 bool HallCalibration::running() const {
   return status_.stage >= CalibrationStage::Baseline &&
          status_.stage <= CalibrationStage::Sweep;
 }
-void HallCalibration::fail(CalibrationError error) {
+void HallCalibration::fail(CalibrationError error, CalibrationFailReason reason) {
   candidate_.valid = false;
   status_.error = error;
+  status_.fail_reason = reason;
   status_.stage = CalibrationStage::Failed;
 }
-void HallCalibration::beginCapture(CalibrationStage stage, uint16_t count) {
+void HallCalibration::rejectFrame(CalibrationError error,
+                                  CalibrationFailReason reason) {
+  if (status_.stage != CalibrationStage::Sweep ||
+      ++sweep_bad_frames_ >= kSweepBadFrameLimit)
+    fail(error, reason);
+}
+void HallCalibration::beginCapture(CalibrationStage stage, uint16_t count,
+                                   uint32_t now) {
   status_.stage = stage;
+  stage_started_us_ = now;
   status_.collected = 0;
   status_.required = count;
   for (uint8_t i = 0; i < kChannels; ++i) {
     mean_[i] = 0;
     m2_[i] = 0;
+    half_delta_[i] = 0;
   }
   have_sample_ = false;
 }
@@ -41,7 +62,7 @@ bool HallCalibration::start(uint32_t id, uint32_t now, bool removed, float left,
   status_ = {};
   status_.job_id = id;
   started_us_ = now;
-  beginCapture(CalibrationStage::Baseline, 256);
+  beginCapture(CalibrationStage::Baseline, 256, now);
   return true;
 }
 bool HallCalibration::captureReference(uint8_t channel, uint32_t now) {
@@ -49,7 +70,7 @@ bool HallCalibration::captureReference(uint8_t channel, uint32_t now) {
   if (status_.stage != CalibrationStage::WaitReference ||
       channel != status_.next_reference)
     return false;
-  beginCapture(CalibrationStage::Reference, 128);
+  beginCapture(CalibrationStage::Reference, 128, now);
   return true;
 }
 bool HallCalibration::captureNode(float mm, uint32_t now) {
@@ -64,7 +85,7 @@ bool HallCalibration::captureNode(float mm, uint32_t now) {
        mm - candidate_.nodes[candidate_.node_count - 1].mm < 0.5f))
     return false;
   node_mm_ = mm;
-  beginCapture(CalibrationStage::NodeCapture, 128);
+  beginCapture(CalibrationStage::NodeCapture, 128, now);
   return true;
 }
 bool HallCalibration::beginSweep(uint32_t now) {
@@ -99,9 +120,10 @@ bool HallCalibration::beginSweep(uint32_t now) {
     fail(CalibrationError::InvalidMap);
     return false;
   }
-  // 每个采样周期只验证一个曲线点，避免一次完成最多80次投影阻塞其他输入。
+  // 每周期最多检查三个段对，沿用现有 MapCheck 的进度和采样节奏。
   status_.stage = CalibrationStage::MapCheck;
-  status_.required = (candidate_.node_count - 1) * 5;
+  stage_started_us_ = now;
+  status_.required = (candidate_.node_count - 1) * kMapBatchesPerSegment;
   status_.collected = 0;
   have_sample_ = false;
   return true;
@@ -110,17 +132,20 @@ bool HallCalibration::finishSweep(uint32_t now) {
   tick(now);
   if (status_.stage != CalibrationStage::Sweep)
     return false;
-  candidate_.valid = true;
-  if (!validateCalibrationStructure(candidate_)) {
-    fail(CalibrationError::MissingCoverage);
+  const uint32_t all_segments = (1u << (candidate_.node_count - 1)) - 1u;
+  if (!candidate_.sweep_left || !candidate_.sweep_right ||
+      candidate_.sweep_segments != all_segments) {
+    status_.error = CalibrationError::MissingCoverage;
     return false;
   }
+  candidate_.valid = true;
+  status_.error = CalibrationError::None;
   status_.stage = CalibrationStage::Completed;
   return true;
 }
 void HallCalibration::tick(uint32_t now) {
   // 整个任务最长180秒；调用者可以显式取消后再开新任务。
-  if (running() && now - started_us_ >= 180000000u)
+  if (running() && static_cast<int32_t>(now - started_us_) >= kJobTimeoutUs)
     fail(CalibrationError::Timeout);
 }
 void HallCalibration::cancel() {
@@ -132,50 +157,56 @@ void HallCalibration::cancel() {
 }
 void HallCalibration::sample(const Sample &s) {
   tick(s.timestamp_us);
-  if (!running())
+  if (!running() || before(s.timestamp_us, stage_started_us_))
     return;
   if (status_.stage == CalibrationStage::WaitReference ||
       status_.stage == CalibrationStage::WaitNode)
     return;
-  if (!s.ok) {
-    fail(CalibrationError::SamplingError);
-    return;
-  }
-  for (uint16_t r : s.raw)
-    if (r <= 8 || r >= 4087) {
-      fail(CalibrationError::Saturated);
-      return;
-    }
-  // 不重复计入同一采样；采样断序或缺采大于10ms时拒绝静态校准。
+  // 忽略重复和乱序样本。扫轨缺采只打断连续性，已经验证的覆盖仍然有效。
   if (have_sample_) {
-    if (s.sequence == last_sequence_ || s.timestamp_us == last_sample_us_)
+    if (s.sequence == last_sequence_ || s.timestamp_us == last_sample_us_ ||
+        before(s.timestamp_us, last_sample_us_))
       return;
-    if (s.sequence - last_sequence_ != 1u ||
-        s.timestamp_us - last_sample_us_ > 10000u) {
-      fail(CalibrationError::SamplingError);
-      return;
+    const bool gap = s.timestamp_us - last_sample_us_ > kMaxSampleGapUs;
+    const bool missing = s.sequence - last_sequence_ != 1u;
+    if (gap || missing) {
+      if (status_.stage != CalibrationStage::Sweep) {
+        fail(CalibrationError::SamplingError, gap ? CalibrationFailReason::SampleGap
+                                                  : CalibrationFailReason::SequenceGap);
+        return;
+      }
+      sweep_bad_frames_ = 0;
     }
   }
   have_sample_ = true;
   last_sequence_ = s.sequence;
   last_sample_us_ = s.timestamp_us;
-  if (status_.stage == CalibrationStage::MapCheck) {
-    const uint8_t segment = status_.collected / 5, step = status_.collected % 5;
-    float r[kChannels]{};
-    for (uint8_t i = 0; i < kChannels; ++i)
-      r[i] = candidate_.nodes[segment].response[i] +
-             (step * 0.25f) * (candidate_.nodes[segment + 1].response[i] -
-                               candidate_.nodes[segment].response[i]);
-    if (project(r, candidate_).ambiguous) {
-      fail(CalibrationError::InvalidMap);
+  if (!s.ok) {
+    rejectFrame(CalibrationError::SamplingError, CalibrationFailReason::AdcFrame);
+    return;
+  }
+  for (uint16_t r : s.raw)
+    if (r <= 8 || r >= 4087) {
+      rejectFrame(CalibrationError::Saturated);
       return;
     }
+  if (status_.stage == CalibrationStage::MapCheck) {
+    const uint8_t segment = status_.collected / kMapBatchesPerSegment;
+    const uint8_t batch = status_.collected % kMapBatchesPerSegment;
+    for (uint8_t other = segment + 1 + batch; other + 1 < candidate_.node_count;
+         other += kMapBatchesPerSegment)
+      if (!calibrationSegmentsDistinguishable(candidate_, segment, other)) {
+        fail(CalibrationError::InvalidMap, CalibrationFailReason::AmbiguousCurve);
+        return;
+      }
     ++status_.collected;
     if (status_.collected == status_.required) {
       status_.stage = CalibrationStage::Sweep;
       status_.collected = 0;
       status_.required = 0;
       have_sample_ = false; // 随后的真实扫重新建立采样参考。
+      stage_started_us_ = s.timestamp_us + 1u;
+      sweep_bad_frames_ = 0;
     }
     return;
   }
@@ -183,15 +214,19 @@ void HallCalibration::sample(const Sample &s) {
     float r[kChannels]{};
     responses(s, candidate_, r);
     const Projection p = project(r, candidate_);
-    // 标定折线的35-count容差只是工程起点；偏离/失磁不算覆盖并拒绝本次任务。
+    // 只用有效样本累计覆盖，连续坏帧才结束任务。
     float signal = 0;
     for (float value : r)
       if (value > 0)
         signal += value;
     if (p.ambiguous || p.distance2 > 35 * 35 || signal < 80) {
-      fail(CalibrationError::InvalidMap);
+      const auto reason = signal < 80 ? CalibrationFailReason::SweepWeakField
+                           : p.ambiguous ? CalibrationFailReason::SweepAmbiguous
+                                         : CalibrationFailReason::SweepOffCurve;
+      rejectFrame(CalibrationError::InvalidMap, reason);
       return;
     }
+    sweep_bad_frames_ = 0;
     if (p.fraction >= 0.2f && p.fraction <= 0.8f)
       candidate_.sweep_segments |= 1u << p.segment;
     if (p.segment == 0 && p.fraction <= 0.05f)
@@ -206,6 +241,9 @@ void HallCalibration::sample(const Sample &s) {
   ++status_.collected;
   // Welford在线均值/方差，无保存样本数组、长窗口或等待循环。
   for (uint8_t i = 0; i < kChannels; ++i) {
+    half_delta_[i] += status_.collected <= status_.required / 2
+                          ? -static_cast<int32_t>(s.raw[i])
+                          : s.raw[i];
     const float d = s.raw[i] - mean_[i];
     mean_[i] += d / status_.collected;
     m2_[i] += d * (s.raw[i] - mean_[i]);
@@ -215,10 +253,19 @@ void HallCalibration::sample(const Sample &s) {
 }
 void HallCalibration::finishCapture() {
   float noise[kChannels]{};
+  const float half_count = status_.required / 2;
+  const float mean_gap_scale = 6 / squareRoot(status_.required);
   for (uint8_t i = 0; i < kChannels; ++i) {
     noise[i] = squareRoot(m2_[i] / (status_.collected - 1));
     if (noise[i] > 8) {
       fail(CalibrationError::Noisy);
+      return;
+    }
+  }
+  for (uint8_t i = 0; i < kChannels; ++i) {
+    const float mean_gap = magnitude(half_delta_[i] / half_count);
+    if (mean_gap > 2.0f && mean_gap > mean_gap_scale * noise[i]) {
+      fail(CalibrationError::Noisy, CalibrationFailReason::StaticDrift);
       return;
     }
   }

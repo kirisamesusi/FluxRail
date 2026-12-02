@@ -431,6 +431,12 @@ fieldset.light:disabled .lrow{opacity:.62}
 .bubble[data-kind="info"]{--bc:#9CCBE6;border-color:#9CCBE6}
 .bubble[data-kind="warn"]{--bc:#C2456F;border-color:#C2456F}
 .bubble[data-kind="err"]{--bc:#B23A48;border-color:#B23A48}
+.bubble .ba button{cursor:pointer}
+.bubble[data-kind="err"] .ba button{border-color:#B23A48;color:#B23A48;font-weight:700}
+
+/* 检查器读数下方的传感器警示：符号 + 文字，不只靠颜色 */
+.readout .sensor-warn{font-size:13px;font-weight:600;color:#B23A48}
+.readout .sensor-warn[hidden]{display:none}
 
 /* 色球固定按钮 */
 .sw-row{align-items:flex-start}
