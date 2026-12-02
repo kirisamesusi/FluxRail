@@ -197,7 +197,11 @@ test('自动重连序号校验与 ACK 前未确认断开文案', async () => {
 });
 
 test('底栏左下角展示等宽 Web 版本号', async () => {
-  const { readFile } = await import('node:fs/promises');
   const html = await readFile(new URL('../index.html', import.meta.url), 'utf8');
   assert.match(html, /id="web-version"[^>]*>v\d+\.\d+/);
+});
+
+test('设备面板点击左右旋钮与滑轨会切换右侧检查器', async () => {
+  const app = await readFile(new URL('../src/app.js', import.meta.url), 'utf8');
+  assert.match(app, /\['knobL',\s*'knobR',\s*'slider'\][\s\S]*?\.onclick\s*=[\s\S]*?select\(\{\s*type\s*\}\)/);
 });

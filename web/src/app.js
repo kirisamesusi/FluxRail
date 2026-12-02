@@ -229,6 +229,7 @@ function renderEditors() {
 // ---------- 设备面板 ----------
 const knobSVG = side => `<svg viewBox="0 0 160 160" aria-hidden="true"><defs><linearGradient id="rg${side}" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#CBEAF8"/><stop offset="1" stop-color="#FAD3E2"/></linearGradient><radialGradient id="cap${side}" cx="50%" cy="32%" r="75%"><stop offset="0" stop-color="#FFFFFF"/><stop offset="1" stop-color="#FFF0F6"/></radialGradient></defs><circle cx="80" cy="80" r="73" fill="none" stroke="#9CCBE6" stroke-width="3" stroke-dasharray="1 8" stroke-linecap="round"/><circle cx="80" cy="80" r="58" fill="none" stroke="url(#rg${side})" stroke-width="18"/><circle cx="80" cy="80" r="66.5" fill="none" stroke="#fff" stroke-opacity=".7" stroke-width="2"/><circle cx="80" cy="80" r="45" fill="url(#cap${side})" stroke="#fff" stroke-width="3"/><circle cx="80" cy="80" r="45" fill="none" stroke="#F6D5E2" stroke-width="1.5"/><g class="mn"><circle cx="80" cy="22" r="11" fill="#8FD3F0" stroke="#fff" stroke-width="4.5"/></g><g class="ma"><rect x="76" y="41" width="8" height="14" rx="4" fill="#F7A8C4"/></g><text x="80" y="87" text-anchor="middle" font-size="14" font-weight="800" fill="#1F3A4A" font-family="inherit">${side === 'L' ? '左旋钮' : '右旋钮'}</text></svg>`;
 $('knobL').innerHTML = knobSVG('L'); $('knobR').innerHTML = knobSVG('R'); // 固定内置SVG，不含设备文本
+for (const type of ['knobL', 'knobR', 'slider']) $(type).onclick = () => { if (selection.type !== type) select({ type }); };
 const keyButtons = new Map();
 function buildKeys() {
   const make = (id, wide) => {
