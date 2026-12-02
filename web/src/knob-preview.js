@@ -10,6 +10,11 @@ export function projectPreview(turns,config){
   const scaled=turns*config.gain*(config.invert?-1:1);
   return {rawAngle:angleInTurn(turns),scaledTurns:scaled,scaledAngle:angleInTurn(scaled),axis:config.axis===1?'Y':'X'};
 }
+/** 滑轨粉色填充条从中间基准点（50%）向输出位置左右展开。 */
+export function sliderFill(out){
+  const clamped=Math.max(0,Math.min(1,Number.isFinite(out)?out:0.5));
+  return {left:Math.min(0.5,clamped)*100,width:Math.abs(clamped-0.5)*100};
+}
 /** 给旋钮元素挂上滚轮 / 拖动输入。enabled() 为 false（真实设备、未连接、非手动模式）时完全不响应；
  * rotate(deltaTurns) 由调用者累加到模拟信号上，调用者负责平滑显示，转动不会一格一格地跳。 */
 export function attachManualKnob(element,{enabled,rotate}){
