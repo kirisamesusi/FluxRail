@@ -6,8 +6,11 @@ export class Device {
   constructor(client) { this.client=client; this.selected=null; this.ready=false; }
   async handshake() { this.hello=verifyHello(await this.client.request('hello')); await this.refresh(); }
   async refresh(selected=this.selected) {
+    // A partial/failed readback must never leave the previous writable state active.
+    this.ready=false;
     const status=await this.client.request('get_status');const revision=this.client.revision;
-    assert(status.config_ready && !status.applying && status.maintenance==='idle','设备仍在应用/维护，请稍后读回');
+    // 与固件 BUSY 同一错误码：连接读回可据此有限重试只读请求，写请求绝不重试。
+    if(!(status.config_ready && !status.applying && status.maintenance==='idle'))throw Object.assign(new Error('设备仍在应用/维护，请稍后读回'),{code:'BUSY'});
     let meta=null, profiles=[], profile;
     const check=()=>assert(this.client.revision===revision,'读取期间配置变化，请重新读回');
     if(this.hello.capabilities.profiles) {

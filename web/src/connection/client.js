@@ -6,6 +6,17 @@ export class ProtocolError extends Error {
   constructor(code, message) { super(message); this.code = code; }
 }
 const fail = (code, message) => new ProtocolError(code, message);
+/** 只读命令：超时也只说明“没读到”，设备设置不会因此改变。其余命令一律按写请求处理。 */
+export const READ_OPS = new Set(['hello', 'get_status', 'get_device', 'list_profiles', 'get_profile', 'get_config', 'get_motion', 'export_config']);
+export const isReadOp = op => READ_OPS.has(op);
+export function timeoutError(op) {
+  const error = isReadOp(op)
+    ? fail('TIMEOUT', '设备未及时响应只读请求 ' + op + '，连接已关闭；设备设置未因此改变，重新连接即可')
+    : fail('TIMEOUT', '结果未知：设备可能已执行。重新连接读回后再决定下一步');
+  error.op = op; error.write = !isReadOp(op);
+  return error;
+}
+export const asciiJson = text => text.replace(/[^\x00-\x7f]/g, ch => '\\u' + ch.charCodeAt(0).toString(16).padStart(4, '0'));
 export class LineFramer {
   constructor(onLine, onError, limit = 4096) {
     this.onLine = onLine; this.onError = onError; this.limit = limit;
@@ -90,7 +101,8 @@ export class SerialClient {
     if (!this.alive) throw fail('DISCONNECTED', '会话已结束，未发送排队请求');
     this.id = this.id % 0xffffffff + 1;
     const id = this.id;
-    const line = JSON.stringify({ protocol_version: 1, id, op, payload });
+    // 线路保持纯ASCII：模板中文名只以JSON \uXXXX 转义发送（固件解码为UTF-8）。
+    const line = asciiJson(JSON.stringify({ protocol_version: 1, id, op, payload }));
     if (/[^\x00-\x7f]/.test(line) || line.length > 4096) throw fail('INVALID_REQUEST', '请求必须为ASCII且不超过4096字节');
     let timer;
     const response = new Promise((resolve, reject) => {
@@ -98,7 +110,7 @@ export class SerialClient {
     });
     const deadline = new Promise((_, reject) => {
       timer = setTimeout(() => {
-        const error = fail('TIMEOUT', '结果未知：设备可能已执行。重新连接读回后再决定下一步');
+        const error = timeoutError(op);
         this.abort(error); reject(error);
       }, timeout);
     });
@@ -113,7 +125,8 @@ export class SerialClient {
   }
   abort(error) {
     if (!this.alive) return;
-    this.alive = false; this.pending?.reject(error); this.onFault(error);
+    // 保留首个中断原因，页面据此显示错误码与原因，而不是笼统的“连接失败”。
+    this.alive = false; this.fault = error; this.pending?.reject(error); this.onFault(error);
     void this.close();
   }
   async close() {

@@ -34,3 +34,16 @@ desktop.ini
 # Release exports stay local; verified historical rollback artifacts under
 # backups/ remain tracked together with their source and SHA manifests.
 /releases/
+
+# Keep main branch clean: exclude 3D models, CAD, PCB, local outputs, and rollback archives.
+/design/
+/pcb/
+/outputs/
+/backups/
+/references/
+/.trimind/
+*.step
+*.stp
+*.stl
+*.dxf
+*.zip

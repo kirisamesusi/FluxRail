@@ -1,10 +1,32 @@
 #include "ConfigProtocol.h"
 #include "../common/FirmwareInfo.h"
 #include "../keyboard/KeyboardTypes.h"
+#include <float.h>
 namespace fluxrail {
 namespace protocol {
+namespace {
+// Lifetime counters can exceed the fixed-point range of JsonWriter::real.
+void telemetryReal(JsonWriter &w, double value) {
+  if (!(value >= -DBL_MAX && value <= DBL_MAX)) {
+    w.number(0);
+    return;
+  }
+  uint32_t exponent = 0;
+  while (value < -1000000 || value > 1000000) {
+    value /= 10;
+    ++exponent;
+  }
+  w.real(value);
+  if (exponent) {
+    w.literal("e");
+    w.number(exponent);
+  }
+}
+} // namespace
 void ConfigProtocol::resetSession() {
   rx_size_ = tx_size_ = tx_sent_ = 0;
+  tx_progress_us_ = 0;
+  tx_needs_delimiter_ = false;
   id_ = 0;
   dropping_ = pending_ = pending_save_ = pending_device_ = false;
   pending_reboot_ = reboot_response_ = pending_calibration_ = false;
@@ -186,6 +208,20 @@ void ConfigProtocol::dispatch(uint32_t now, ConfigHost &h) {
       w.number(stats_.rejected);
       w.literal(",\"overlong_lines\":");
       w.number(stats_.overlong_lines);
+      w.literal(",\"flash_bytes\":");
+      const uint32_t flash_bytes = h.flashBytes();
+      if (flash_bytes)
+        w.number(flash_bytes);
+      else
+        w.literal("null");
+      w.literal(",\"flash_ok\":");
+      w.boolean(h.flashOk());
+      w.literal(",\"app_recoveries\":");
+      w.number(h.appRecoveries());
+      w.literal(",\"core0_max_us\":");
+      w.number(h.core0MaxUs());
+      w.literal(",\"sensor_fault_mask\":");
+      w.number(h.sensorFaultMask());
       w.literal("}");
     }
     finish(w);
@@ -273,6 +309,8 @@ void ConfigProtocol::motionReply(const ConfigHost &h, bool calibration_only) {
     w.boolean(s->calibration.sweep_left);
     w.literal(",\"sweep_right\":");
     w.boolean(s->calibration.sweep_right);
+    w.literal(",\"fail_reason\":");
+    w.number(uint8_t(s->calibration.fail_reason));
     w.literal("}");
     if (!calibration_only) {
       w.literal(",\"adc_started\":");
@@ -316,12 +354,15 @@ void ConfigProtocol::motionReply(const ConfigHost &h, bool calibration_only) {
       w.number(s->adc_stats.max_span_us);
       w.literal(",\"max_service_us\":");
       w.number(s->adc_stats.max_service_us);
+      w.literal(",\"signal\":");
+      w.real(s->hall.signal);
       w.literal("},\"knobs\":[");
       for (uint8_t i = 0; i < 2; ++i) {
         if (i)
           w.literal(",");
         const auto &k = s->knobs[i];
         const auto &p = s->push[i];
+        const auto &stats = s->knob_stats[i];
         w.literal("{\"knob_id\":");
         w.number(i);
         w.literal(",\"valid\":");
@@ -335,21 +376,31 @@ void ConfigProtocol::motionReply(const ConfigHost &h, bool calibration_only) {
         w.literal(",\"raw_angle\":");
         w.number(k.raw_angle);
         w.literal(",\"raw_turns\":");
-        w.real(k.raw_turns);
+        telemetryReal(w, k.raw_turns);
         w.literal(",\"scaled_turns\":");
-        w.real(k.scaled_turns);
+        telemetryReal(w, k.scaled_turns);
         w.literal(",\"quality\":");
         w.number(uint8_t(k.quality));
         w.literal(",\"crc_errors\":");
-        w.number(s->knob_stats[i].crc_errors);
+        w.number(stats.crc_errors);
         w.literal(",\"transport_errors\":");
-        w.number(s->knob_stats[i].transport_errors);
+        w.number(stats.transport_errors);
         w.literal(",\"raw_push\":");
         w.boolean(p.raw_gpio);
         w.literal(",\"ssi_push\":");
         w.boolean(p.ssi_push);
         w.literal(",\"filtered_push\":");
         w.boolean(p.filtered_down);
+        w.literal(",\"strong_field\":");
+        w.number(stats.strong_field);
+        w.literal(",\"weak_field\":");
+        w.number(stats.weak_field);
+        w.literal(",\"loss_of_track\":");
+        w.number(stats.loss_of_track);
+        w.literal(",\"ambiguous\":");
+        w.number(stats.ambiguous);
+        w.literal(",\"gaps\":");
+        w.number(stats.gaps);
         w.literal("}");
       }
       w.literal("],\"core1_max_service_us\":");
@@ -367,6 +418,30 @@ void ConfigProtocol::motionReply(const ConfigHost &h, bool calibration_only) {
     w.number(h.deviceConfig()->calibration_generation);
     w.literal(",\"calibration_valid\":");
     w.boolean(h.deviceConfig()->calibration.valid);
+  }
+  if (!calibration_only) {
+    const auto r = h.routingDiagnostics();
+    w.literal(",\"routing\":{\"owners\":[");
+    w.number(r.owners[0]);
+    w.literal(",");
+    w.number(r.owners[1]);
+    w.literal("],\"switches\":[");
+    w.number(r.switches[0]);
+    w.literal(",");
+    w.number(r.switches[1]);
+    w.literal("],\"discarded\":[");
+    telemetryReal(w, r.discarded[0]);
+    w.literal(",");
+    telemetryReal(w, r.discarded[1]);
+    w.literal("],\"discarded_abs\":[");
+    telemetryReal(w, r.discarded_abs[0]);
+    w.literal(",");
+    telemetryReal(w, r.discarded_abs[1]);
+    w.literal("],\"queue_full\":");
+    w.number(r.queue_full);
+    w.literal(",\"hall_superseded\":");
+    w.number(r.hall_superseded);
+    w.literal("}");
   }
   w.literal("}");
   finish(w);
@@ -461,26 +536,44 @@ bool ConfigProtocol::dispatchMotion(uint16_t op, uint16_t p, uint32_t now,
 }
 void ConfigProtocol::service(uint32_t now, CdcPort &port, ConfigHost &h) {
   bool online = online_;
-  if (!port.connectionState(online))
-    return;
-  if (online != online_) {
+  const bool observed = port.connectionState(online);
+  if (observed && online != online_) {
     online_ = online;
     if (pending_reboot_ || reboot_response_)
       h.rebootResponseComplete(false, now);
     resetSession();
   }
-  if (!online_)
+  if (tx_size_ && now - tx_progress_us_ >= kTxTimeoutUs) {
+    // Close any prefix already handed to the USB FIFO before a later response.
+    const bool partial = tx_needs_delimiter_ || tx_sent_ != 0;
+    h.rebootResponseComplete(false, now);
+    resetSession();
+    tx_needs_delimiter_ = partial;
+    ++stats_.tx_timeouts;
+    return;
+  }
+  if (!observed || !online_)
     return;
   if (tx_size_) {
+    if (tx_needs_delimiter_) {
+      if (port.write("\n", 1) == 1) {
+        tx_needs_delimiter_ = false;
+        tx_progress_us_ = now;
+      }
+      return;
+    }
     const uint32_t remaining = tx_size_ - tx_sent_,
                    budget = remaining < 64 ? remaining : 64;
     const uint32_t sent = port.write(tx_ + tx_sent_, budget);
-    if (sent <= budget)
+    if (sent && sent <= budget) {
       tx_sent_ += static_cast<uint16_t>(sent);
+      tx_progress_us_ = now;
+    }
     if (tx_sent_ == tx_size_)
       tx_size_ = tx_sent_ = 0;
     return; // Backpressure never executes the next buffered request.
   }
+  tx_progress_us_ = now;
   if (reboot_response_) {
     if (h.rebootFailed() || now - apply_started_us_ >= 3000000) {
       h.rebootResponseComplete(false, now);

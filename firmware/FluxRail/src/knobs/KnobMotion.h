@@ -12,6 +12,7 @@ public:
   Motion sample(const Sample &sample, uint8_t knob_id, uint32_t epoch);
   const MotionStats &stats() const { return stats_; }
 private:
+  void discardFilterTail();
   Settings settings_{};
   MotionStats stats_{};
   int64_t total_ticks_ = 0, activity_anchor_ = 0;

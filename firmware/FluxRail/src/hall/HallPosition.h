@@ -21,8 +21,9 @@ private:
   Settings settings_{};
   Calibration calibration_{};
   uint32_t revision_ = 0, epoch_ = 0, last_us_ = 0, last_sequence_ = 0,
-           activity_us_ = 0;
+           activity_us_ = 0, reversal_remaining_us_ = 0;
   float filtered_mm_ = 0, last_raw_mm_ = 0, activity_anchor_ = 0;
+  float filtered_delta_mm_ = 0;
   float held_mm_ = 0, held_p_ = 0, held_output_ = 0;
   bool referenced_ = false, field_valid_ = false, activity_seen_ = false;
 };

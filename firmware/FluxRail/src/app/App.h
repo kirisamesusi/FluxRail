@@ -36,21 +36,28 @@ public:
   // 仅核心0：true表示接受异步申请；必须等appliedRevision到目标值才算完成。
   bool applyRuntimeConfig(const common::RuntimeConfig &config, uint32_t now_us);
   uint32_t appliedRevision() const {
-    return coordinator_.ready() ? coordinator_.appliedConfig().revision : 0;
+    return ready() ? coordinator_.appliedConfig().revision : 0;
   }
   const AppStats &stats() const { return stats_; }
   const common::RuntimeConfig &appliedConfig() const override {
     return coordinator_.appliedConfig();
   }
   uint32_t requestedRevision() const override { return requested_.revision; }
-  bool ready() const override { return coordinator_.ready(); }
-  bool busy() const override {
-    return coordinator_.busy() || save_pending_ ||
-           reboot_phase_ != RebootPhase::Idle || calibration_running_ ||
-           calibration_phase_ != CalibrationPhase::Idle ||
-           calibration_commit_pending_;
+  bool ready() const override {
+    return coordinator_.ready() && recovery_ == Recovery::None &&
+           !resync_pending_;
   }
-  bool failed() const override { return coordinator_.failed(); }
+  bool busy() const override {
+    return coordinator_.busy() || resync_pending_ ||
+           (recovery_ != Recovery::None && recovery_ != Recovery::Stopped) ||
+           save_pending_ ||
+           reboot_phase_ != RebootPhase::Idle || calibration_running_ ||
+           calibrationPending();
+  }
+  bool failed() const override {
+    return recovery_ == Recovery::Stopped ||
+           (coordinator_.failed() && recovery_ != Recovery::Backoff);
+  }
   uint16_t physicalMask() const override {
     return static_cast<uint16_t>(
         bridge_.physical_mask.load(std::memory_order_acquire));
@@ -64,6 +71,12 @@ public:
                    uint32_t now_us) override;
   uint32_t savedRevision() const override { return store_.savedRevision(); }
   bool flashAvailable() const override { return store_.available(); }
+  uint32_t flashBytes() const override { return store_.flashBytes(); }
+  bool flashOk() const override { return store_.flashOk(); }
+  uint32_t appRecoveries() const override { return stats_.recoveries; }
+  uint32_t core0MaxUs() const override { return stats_.core0_max_service_us; }
+  uint8_t sensorFaultMask() const override;
+  protocol::RoutingDiagnostics routingDiagnostics() const override;
   uint8_t validSlots() const override { return store_.validSlots(); }
   bool save(uint32_t now_us) override;
   bool saving() const override { return save_pending_; }
@@ -85,7 +98,8 @@ public:
                           uint32_t) override;
   bool calibrationPending() const override {
     return calibration_phase_ != CalibrationPhase::Idle ||
-           calibration_commit_pending_ || calibration_finish_wait_;
+           calibration_commit_pending_ || calibration_finish_wait_ ||
+           calibration_abort_job_id_;
   }
   bool calibrationSucceeded() const override { return calibration_ok_; }
   bool bootloader(uint32_t now) override;
@@ -111,7 +125,9 @@ private:
   bool calibration_running_ = false, calibration_ok_ = false,
        calibration_commit_pending_ = false, calibration_finish_wait_ = false;
   uint32_t calibration_started_us_ = 0, route_epoch_ = 0,
-           calibration_job_id_ = 0;
+           calibration_job_id_ = 0, calibration_abort_job_id_ = 0;
+  bool calibration_cancel_sent_ = false;
+  void abortCalibration();
   void serviceCalibration(uint32_t now);
   void serviceMotion(uint32_t now, usb::UsbBackend &hid, bool streaming);
   lighting::Ws2812OutputRp2040 leds_;
@@ -119,10 +135,21 @@ private:
   common::DeviceConfig device_{}, candidate_{};
   config::FlashRp2040 flash_;
   config::ConfigStore store_{flash_};
+  enum class Recovery : uint8_t {
+    None, Backoff, Retry, RollbackPending, Rollback, Stopped
+  };
+  Recovery recovery_ = Recovery::None;
+  uint32_t recovery_since_us_ = 0;
+  uint8_t recovery_retries_ = 0, release_step_ = 0;
+  bool resync_pending_ = false, deferred_resync_used_ = false;
+  void prepareRollback(uint32_t now);
+  void serviceConfiguration(uint32_t now, usb::UsbBackend &hid,
+                            bool connected);
+  void serviceDeferredRelease(usb::UsbBackend &hid);
   enum class RebootPhase : uint8_t { Idle, Pausing, WaitResponse, Detached };
   RebootPhase reboot_phase_ = RebootPhase::Idle;
   bool reboot_failed_ = false, boot_prepared_ = false, forced_normal_ = false,
-       hid_profile_pending_ = true, bootloader_pending_ = false;
+       hid_profile_pending_ = false, bootloader_pending_ = false;
   uint32_t reboot_started_us_ = 0, detached_us_ = 0;
   void serviceReboot(uint32_t now, bool connected);
   bool device_pending_ = false, save_pending_ = false, save_written_ = false;

@@ -1,5 +1,8 @@
 #include "hall/HallModule.h"
 #include "hall/HallSampler.h"
+#ifdef HALL_SIMULATE_RP2040_ADC
+#include "hall/HallAdcRp2040.h"
+#endif
 #include <stddef.h>
 using namespace fluxrail::hall;
 
@@ -28,6 +31,9 @@ volatile uint32_t checks = 0;
 extern "C" const uint32_t hall_layout[6] = {
     sizeof(Sample),     sizeof(Estimate),     sizeof(Calibration),
     sizeof(HallModule), sizeof(HallPosition), sizeof(HallCalibration)};
+static_assert(sizeof(CalibrationStatus) == 20);
+static_assert(offsetof(CalibrationStatus, sweep_segments) == 12);
+static_assert(offsetof(CalibrationStatus, sweep_right) == 17);
 #define CHECK(x)                                                               \
   do {                                                                         \
     ++checks;                                                                  \
@@ -350,7 +356,9 @@ extern "C" int test_calibration_cancel_timeout_noise_coverage_keeps_old() {
   feed.capture(module, at(-41, c, 0, 0), 1);
   CHECK(!module.finishSweep(feed.time));
   CHECK(module.calibrationStatus().error == CalibrationError::MissingCoverage);
+  CHECK(module.calibrationStatus().stage == CalibrationStage::Sweep);
   CHECK(module.calibration().valid);
+  module.cancelCalibration();
   CHECK(module.startCalibration(15, 0, true, -41, 39));
   Sample clipped{};
   clipped.raw[0] = 4095;
@@ -367,6 +375,8 @@ extern "C" int test_calibration_cancel_timeout_noise_coverage_keeps_old() {
   ok.timestamp_us = 2000;
   module.sample(ok);
   CHECK(module.calibrationStatus().error == CalibrationError::SamplingError);
+  CHECK(module.calibrationStatus().fail_reason ==
+        CalibrationFailReason::SequenceGap);
   CHECK(module.calibration().baseline[0] == 2048);
   return 0;
 }
@@ -607,3 +617,362 @@ test_calibration_control_cooperative_checks_and_command_timeout() {
   CHECK(!job.candidate().valid);
   return 0;
 }
+
+// Product scale s=1.0..10.0 is converted once by Web to schema2 gain=s/5.
+// Run the actual Hall algorithm for all 91 settings, both orientations.
+extern "C" int test_web_sensitivity_scale() {
+  const auto c = fixture();
+  for (int tenth = 10; tenth <= 100; ++tenth) {
+    for (int inverted = 0; inverted < 2; ++inverted) {
+      HallPosition p; auto s = enabled();
+      s.center_gain = static_cast<float>(tenth) / 50.0f;
+      s.invert = inverted != 0;
+      CHECK(p.apply(s, 1, 1)); CHECK(p.load(c));
+      for (int i = 0; i <= 4; ++i) {
+        const auto e = p.process(at(-41 + i * 20, c, i, (i + 1) * 1000));
+        CHECK(e.valid); CHECK(near(e.p, i * 0.25f, 0.001f));
+        const float oriented = s.invert ? 1 - e.p : e.p;
+        const float expected = clamp(0.5f + s.center_gain * (oriented - 0.5f), 0, 1);
+        CHECK(near(e.output, expected, 0.001f));
+      }
+    }
+  }
+  return 0;
+}
+
+static Calibration crossingFixture(float separation, float noise) {
+  auto c = fixture();
+  const float points[7][kChannels] = {
+      {200, 300, 500}, {1000, 300, 500}, {900, 900, 500},
+      {430, 730, 500 + separation}, {430, 50, 500 + separation},
+      {530, 50, 900 + separation}, {640, 100, 950 + separation}};
+  for (uint8_t j = 0; j < c.node_count; ++j)
+    for (uint8_t i = 0; i < kChannels; ++i) {
+      c.nodes[j].response[i] = points[j][i];
+      c.nodes[j].noise[i] = noise;
+    }
+  return c;
+}
+
+extern "C" int test_continuous_calibration_distance_and_noise_ambiguity() {
+  const auto crossing = crossingFixture(0, 0.5f);
+  CHECK(validateCalibrationStructure(crossing));
+  for (uint8_t j = 0; j + 1 < crossing.node_count; ++j)
+    for (uint8_t step = 0; step <= 4; ++step) {
+      float response[kChannels]{};
+      for (uint8_t i = 0; i < kChannels; ++i) {
+        const float a = crossing.nodes[j].response[i];
+        response[i] = a + step * 0.25f * (crossing.nodes[j + 1].response[i] - a);
+      }
+      CHECK(!project(response, crossing).ambiguous);
+    }
+  CHECK(!validateCalibration(crossing));
+  CalibrationFeed feed;
+  HallCalibration job;
+  CHECK(prepare(job, feed, crossing, false));
+  CHECK(job.status().stage == CalibrationStage::MapCheck);
+  feed.capture(job, at(crossing.left_mm, crossing, 0, 0), 30);
+  CHECK(job.status().stage == CalibrationStage::Failed);
+  CHECK(job.status().error == CalibrationError::InvalidMap);
+  CHECK(job.status().fail_reason == CalibrationFailReason::AmbiguousCurve);
+
+  const float response[kChannels] = {430, 300, 500};
+  const auto below_floor = crossingFixture(4, 0.5f);
+  CHECK(project(response, below_floor).ambiguous);
+  CHECK(!validateCalibration(below_floor));
+  const auto distinct = crossingFixture(8, 0.5f);
+  CHECK(!project(response, distinct).ambiguous);
+  CHECK(validateCalibration(distinct));
+  const auto noisy = crossingFixture(8, 2);
+  CHECK(validateCalibrationStructure(noisy));
+  CHECK(project(response, noisy).ambiguous);
+  CHECK(!validateCalibration(noisy));
+  const auto separated = crossingFixture(50, 2);
+  CHECK(!project(response, separated).ambiguous);
+  CHECK(validateCalibration(separated));
+
+  auto parallel = crossing;
+  parallel.nodes[3].response[0] = 400;
+  parallel.nodes[4].response[0] = 800;
+  parallel.nodes[3].response[1] = parallel.nodes[4].response[1] = 304;
+  CHECK(!calibrationSegmentsDistinguishable(parallel, 0, 3));
+  parallel.nodes[3].response[1] = parallel.nodes[4].response[1] = 306;
+  CHECK(calibrationSegmentsDistinguishable(parallel, 0, 3));
+  auto fold = crossing;
+  fold.nodes[2].response[0] = 450;
+  fold.nodes[2].response[1] = 301;
+  CHECK(!calibrationSegmentsDistinguishable(fold, 0, 1));
+  return 0;
+}
+
+extern "C" int test_reversal_follows_quickly_and_preserves_noise_filter() {
+  auto c = fixture();
+  auto s = enabled();
+  s.quiet_tau_us = 20000;
+  s.moving_tau_us = 500;
+  s.fast_speed_mm_s = 5000;
+  HallPosition p;
+  CHECK(p.load(c));
+  CHECK(p.apply(s, 1, 1));
+  CHECK(near(p.process(at(0, c, 0, 1000)).mm, 0));
+  const auto forward = p.process(at(5, c, 1, 2000));
+  CHECK(forward.valid && forward.mm > 3);
+  const auto reverse = p.process(at(2, c, 2, 3000));
+  CHECK(reverse.valid && magnitude(reverse.mm - reverse.raw_mm) < 0.50f);
+  const auto follow = p.process(at(1.8f, c, 3, 4000));
+  CHECK(follow.valid && magnitude(follow.mm - follow.raw_mm) < 0.23f);
+
+  c.noise_mm = 0.4f;
+  CHECK(p.load(c));
+  p.process(at(0, c, 0, 1000));
+  const auto fast = p.process(at(5, c, 1, 2000));
+  const auto within_noise = p.process(at(4, c, 2, 3000));
+  CHECK(within_noise.valid && magnitude(within_noise.mm - fast.mm) < 0.1f);
+  CHECK(p.load(c));
+  for (uint32_t i = 0; i < 40; ++i) {
+    const auto e = p.process(at(i == 0 ? 0 : (i % 2 ? 0.1f : -0.1f), c, i,
+                                0xfffffff0u + i * 1000));
+    CHECK(e.valid && !e.active && magnitude(e.mm) < 0.04f);
+  }
+  return 0;
+}
+
+extern "C" int test_calibration_ignores_stale_job_and_stage_samples() {
+  const auto c = fixture();
+  HallCalibration job;
+  CalibrationFeed feed;
+  CHECK(startJob(job, 0xfffffff0u, c));
+  Sample stale{};
+  stale.ok = false;
+  stale.timestamp_us = 0xffffff00u;
+  job.tick(stale.timestamp_us);
+  job.sample(stale);
+  CHECK(job.status().stage == CalibrationStage::Baseline);
+  CHECK(job.status().collected == 0 && job.status().error == CalibrationError::None);
+  Sample empty{};
+  for (auto &raw : empty.raw)
+    raw = 2048;
+  feed.capture(job, empty, 256);
+  CHECK(job.status().stage == CalibrationStage::WaitReference);
+  for (uint8_t i = 0; i < kChannels; ++i) {
+    CHECK(job.captureReference(i, feed.time + 500));
+    stale.timestamp_us = feed.time + 100;
+    job.sample(stale);
+    CHECK(job.status().stage == CalibrationStage::Reference);
+    CHECK(job.status().collected == 0);
+    feed.capture(job, at(kSensorMm[i], c, 0, 0), 128);
+  }
+  CHECK(job.captureNode(c.left_mm, feed.time + 500));
+  stale.timestamp_us = feed.time + 100;
+  job.sample(stale);
+  CHECK(job.status().stage == CalibrationStage::NodeCapture);
+  CHECK(job.status().collected == 0);
+  feed.capture(job, at(c.left_mm, c, 0, 0), 128);
+  CHECK(job.status().stage == CalibrationStage::WaitNode && job.status().nodes == 1);
+  job.tick(0xfffffff0u + 180000000u);
+  CHECK(job.status().error == CalibrationError::Timeout);
+  return 0;
+}
+
+extern "C" int test_calibration_static_windows_reject_uniform_drift() {
+  const auto c = fixture();
+  Sample empty{};
+  for (auto &raw : empty.raw)
+    raw = 2048;
+  for (uint8_t stage = 0; stage < 3; ++stage) {
+    HallCalibration job;
+    CalibrationFeed feed;
+    CHECK(startJob(job, feed.time, c));
+    Sample initial = empty;
+    if (stage > 0) {
+      for (uint16_t i = 0; i < 256; ++i) {
+        Sample jitter = empty;
+        jitter.raw[0] += i % 2 ? 3 : -3;
+        feed.capture(job, jitter, 1);
+      }
+      CHECK(job.status().stage == CalibrationStage::WaitReference);
+      for (uint8_t i = 0; i < (stage == 1 ? 0 : kChannels); ++i) {
+        CHECK(job.captureReference(i, feed.time));
+        feed.capture(job, at(kSensorMm[i], c, 0, 0), 128);
+      }
+      if (stage == 1) {
+        CHECK(job.captureReference(0, feed.time));
+        initial = at(kSensorMm[0], c, 0, 0);
+      } else {
+        CHECK(job.captureNode(c.left_mm, feed.time));
+        initial = at(c.left_mm, c, 0, 0);
+      }
+    }
+    const uint16_t count = stage == 0 ? 256 : 128;
+    for (uint16_t i = 0; i < count; ++i) {
+      Sample drift = initial;
+      drift.raw[stage] += 10 * i / count;
+      feed.capture(job, drift, 1);
+    }
+    CHECK(job.status().stage == CalibrationStage::Failed);
+    CHECK(job.status().error == CalibrationError::Noisy);
+    CHECK(job.status().fail_reason == CalibrationFailReason::StaticDrift);
+  }
+  return 0;
+}
+
+extern "C" int test_sweep_transient_frames_gap_and_incomplete_finish() {
+  const auto c = fixture();
+  HallCalibration job;
+  CalibrationFeed feed;
+  CHECK(prepare(job, feed, c));
+  feed.capture(job, at(c.left_mm, c, 0, 0), 1);
+  CHECK(job.status().sweep_left);
+  CHECK(!job.finishSweep(feed.time));
+  CHECK(job.status().stage == CalibrationStage::Sweep && job.running());
+  CHECK(job.status().error == CalibrationError::MissingCoverage);
+  CHECK(!job.candidate().valid);
+  Sample adc_fault = at(0, c, 0, 0);
+  adc_fault.ok = false;
+  auto saturated = at(0, c, 0, 0);
+  saturated.raw[0] = 4095;
+  auto off_curve = at(0, c, 0, 0);
+  off_curve.raw[0] = 4000;
+  feed.capture(job, adc_fault, 1);
+  feed.capture(job, saturated, 1);
+  feed.time += 20000;
+  feed.capture(job, off_curve, 1);
+  CHECK(job.status().stage == CalibrationStage::Sweep);
+  CHECK(job.status().sweep_segments == 0 && job.status().sweep_left);
+  for (int i = 1; i <= 320; ++i) {
+    if (i == 80 || i == 160 || i == 240)
+      feed.capture(job, off_curve, 1);
+    feed.capture(job, at(c.left_mm + i * 0.25f, c, 0, 0), 1);
+  }
+  CHECK(job.finishSweep(feed.time));
+  CHECK(job.status().stage == CalibrationStage::Completed);
+  CHECK(job.status().error == CalibrationError::None);
+  CHECK(validateCalibration(job.candidate()));
+
+  CHECK(prepare(job, feed, c));
+  feed.capture(job, off_curve, 2);
+  CHECK(job.status().stage == CalibrationStage::Sweep);
+  ++feed.seq; // A skipped attempt breaks a streak even at a short interval.
+  feed.capture(job, off_curve, 2);
+  CHECK(job.status().stage == CalibrationStage::Sweep);
+  feed.capture(job, off_curve, 1);
+  CHECK(job.status().stage == CalibrationStage::Failed);
+  CHECK(job.status().error == CalibrationError::InvalidMap);
+  CHECK(job.status().fail_reason == CalibrationFailReason::SweepOffCurve);
+  return 0;
+}
+
+#ifdef HALL_SIMULATE_RP2040_ADC
+namespace {
+constexpr uint32_t kStallConversion = 1u << 0;
+constexpr uint32_t kStallReset = 1u << 1;
+constexpr uint32_t kStallReady = 1u << 2;
+constexpr uint32_t kConversionError = 1u << 3;
+constexpr uint32_t kStopTimer = 1u << 4;
+constexpr uint32_t kHideReady = 1u << 5;
+struct AdcControl {
+  uint32_t faults, resets, conversions, clock;
+};
+volatile AdcControl &adcControl() {
+  return *reinterpret_cast<volatile AdcControl *>(0x50000000u);
+}
+uint32_t gpio_functions = 0, gpio_inputs = 0, gpio_pulls = 0, gpio_mask = 0;
+bool wrong_pin_config = false;
+} // namespace
+
+extern "C" void gpio_set_function(unsigned pin, unsigned function) {
+  ++gpio_functions;
+  gpio_mask |= 1u << pin;
+  wrong_pin_config |= function != 31;
+}
+extern "C" void gpio_set_input_enabled(unsigned, bool enabled) {
+  ++gpio_inputs;
+  wrong_pin_config |= enabled;
+}
+extern "C" void gpio_set_pulls(unsigned, bool up, bool down) {
+  ++gpio_pulls;
+  wrong_pin_config |= up || down;
+}
+
+extern "C" int test_rp2040_adc_timeout_streak_and_clean_first_sample() {
+  auto &sim = adcControl();
+  HallAdcRp2040 adc;
+  uint16_t raw = 0;
+  CHECK(!adc.read12(0, raw));
+  CHECK(adc.begin());
+  CHECK(sim.resets == 1 && gpio_functions == 3);
+  sim.faults = kConversionError;
+  for (uint8_t i = 0; i < 4; ++i)
+    CHECK(!adc.read12(1, raw));
+  CHECK(sim.resets == 1);
+  for (uint8_t pass = 0; pass < 2; ++pass) {
+    sim.faults = kHideReady;
+    CHECK(!adc.read12(1, raw));
+    CHECK(!adc.read12(1, raw));
+    CHECK(sim.resets == 1);
+    sim.faults = 0;
+    CHECK(adc.read12(1, raw));
+    CHECK(raw == 1100 + sim.conversions);
+  }
+  sim.faults = kStallConversion;
+  sim.clock = 0xfffffff5u;
+  raw = 77;
+  CHECK(!adc.read12(0, raw));
+  CHECK(sim.clock < 20); // Conversion deadline crosses the 32-bit timer wrap.
+  CHECK(!adc.read12(0, raw));
+  CHECK(sim.resets == 1 && raw == 77);
+  CHECK(!adc.read12(0, raw));
+  CHECK(sim.resets == 2 && gpio_functions == 3 && raw == 77);
+  sim.faults = 0;
+  sim.clock += 1000;
+  const auto previous_conversions = sim.conversions;
+  CHECK(adc.read12(2, raw));
+  CHECK(sim.resets == 2 && sim.conversions == previous_conversions + 2);
+  CHECK(raw == 1200 + previous_conversions + 2);
+  CHECK(gpio_functions == 6 && gpio_inputs == 6 && gpio_pulls == 6);
+  CHECK(gpio_mask == (7u << 26) && !wrong_pin_config);
+  const auto adc_cs = *reinterpret_cast<volatile uint32_t *>(0x4004c000u);
+  CHECK((adc_cs & ((31u << 16) | (1u << 1))) == 0);
+  return 0;
+}
+
+extern "C" int test_rp2040_adc_reset_waits_are_bounded_and_retry() {
+  auto &sim = adcControl();
+  HallAdcRp2040 adc;
+  uint16_t raw = 99;
+  sim.faults = kStallReset | kStopTimer;
+  CHECK(!adc.begin());
+  CHECK(sim.resets == 1 && gpio_functions == 0);
+  sim.faults = 0;
+  CHECK(adc.begin());
+  sim.faults = kStallConversion | kStopTimer;
+  for (uint8_t i = 0; i < 3; ++i)
+    CHECK(!adc.read12(0, raw));
+  CHECK(sim.resets == 3 && raw == 99);
+
+  sim.faults = kStallReset;
+  sim.clock += 1000;
+  const auto before_reset_poll = sim.clock;
+  CHECK(!adc.read12(0, raw));
+  CHECK(sim.clock - before_reset_poll < 5);
+  CHECK(gpio_functions == 3);
+  sim.faults = kStallReady;
+  for (uint8_t i = 0; i < 3; ++i)
+    CHECK(!adc.read12(0, raw));
+  CHECK(sim.resets == 4);
+  CHECK(!adc.read12(0, raw));
+  sim.clock += 1000;
+  const auto before_ready_poll = sim.clock;
+  CHECK(!adc.read12(0, raw));
+  CHECK(sim.clock - before_ready_poll < 5);
+  CHECK(gpio_functions == 3);
+
+  sim.faults = 0;
+  for (uint8_t i = 0; i < 3; ++i)
+    CHECK(!adc.read12(0, raw));
+  CHECK(sim.resets == 5 && raw == 99);
+  CHECK(adc.read12(0, raw));
+  CHECK(raw == 1000 + sim.conversions && gpio_functions == 6);
+  return 0;
+}
+#endif

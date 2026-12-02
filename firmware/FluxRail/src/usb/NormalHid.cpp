@@ -102,6 +102,7 @@ bool NormalHid::tryKeyboard(const common::KeyboardState &state) {
   if (!keyboard_.sendReport(0, bytes, sizeof(bytes)))
     return false;
   keyboard_state_ = state;
+  keyboard_snapshot_valid_.store(true, std::memory_order_release);
   ++stats_.keyboard_submitted;
   return true;
 }
@@ -117,6 +118,7 @@ bool NormalHid::tryMouseButtons(uint8_t buttons) {
   if (!mouse_.sendReport(kRelativeReportId, bytes, sizeof(bytes)))
     return false;
   buttons_ = buttons & 7;
+  relative_snapshot_valid_.store(true, std::memory_order_release);
   ++stats_.mouse_submitted;
   return true;
 }
@@ -137,6 +139,7 @@ bool NormalHid::tryRelative(int16_t x, int16_t y) {
     absolute_x_ = next_x;
     absolute_y_ = next_y;
     absolute_submitted_ = true;
+    absolute_snapshot_valid_.store(true, std::memory_order_release);
     absolute_restore_pending_.store(false, std::memory_order_release);
     ++stats_.mouse_submitted;
     return true;
@@ -145,6 +148,7 @@ bool NormalHid::tryRelative(int16_t x, int16_t y) {
   encodeRelativeMouse(buttons_, x, y, bytes);
   if (!mouse_.sendReport(kRelativeReportId, bytes, sizeof(bytes)))
     return false;
+  relative_snapshot_valid_.store(true, std::memory_order_release);
   ++stats_.mouse_submitted;
   return true;
 }
@@ -163,6 +167,7 @@ bool NormalHid::tryAbsolute(float output, int16_t y_counts) {
   absolute_x_ = static_cast<uint16_t>(bytes[1] | (uint16_t(bytes[2]) << 8));
   absolute_y_ = next_y;
   absolute_submitted_ = true;
+  absolute_snapshot_valid_.store(true, std::memory_order_release);
   absolute_restore_pending_.store(false, std::memory_order_release);
   ++stats_.mouse_submitted;
   return true;
@@ -189,6 +194,7 @@ void NormalHid::service(bool streaming) {
   encodeAbsoluteXY(static_cast<float>(absolute_x_) / kAbsoluteAxisMax,
                    absolute_y_, bytes);
   if (mouse_.sendReport(kAbsoluteReportId, bytes, sizeof(bytes))) {
+    absolute_snapshot_valid_.store(true, std::memory_order_release);
     // 绝对状态幂等：重复发送也不再次积分Y；异步失败会重新设置待恢复。
     absolute_restore_pending_.store(false, std::memory_order_release);
     ++stats_.mouse_submitted;
@@ -204,6 +210,12 @@ void NormalHid::reportCompleted(uint8_t instance, uint16_t bytes) {
 }
 void NormalHid::reportFailed(uint8_t instance) {
   if (instance < 2) {
+    if (instance == 0)
+      keyboard_snapshot_valid_.store(false, std::memory_order_release);
+    else {
+      relative_snapshot_valid_.store(false, std::memory_order_release);
+      absolute_snapshot_valid_.store(false, std::memory_order_release);
+    }
     requestAbsoluteRestore();
     faulted_.store(true, std::memory_order_release);
     ++stats_.failed;
@@ -222,7 +234,10 @@ uint16_t NormalHid::getKeyboard(uint8_t id, hid_report_type_t type, uint8_t *b,
   if (type != HID_REPORT_TYPE_INPUT)
     return 0;
   uint8_t bytes[kKeyboardPayloadBytes];
-  encodeKeyboard(keyboard_state_, bytes);
+  encodeKeyboard(keyboard_snapshot_valid_.load(std::memory_order_acquire)
+                     ? keyboard_state_
+                     : common::KeyboardState{},
+                 bytes);
   const uint16_t count = requested < sizeof(bytes) ? requested : sizeof(bytes);
   memcpy(b, bytes, count);
   return count;
@@ -234,11 +249,15 @@ uint16_t NormalHid::getMouse(uint8_t id, hid_report_type_t type, uint8_t *b,
   uint8_t bytes[kMousePayloadBytes];
   uint16_t size;
   if (id == kRelativeReportId) {
-    encodeRelativeMouse(buttons_, 0, 0, bytes);
+    encodeRelativeMouse(
+        relative_snapshot_valid_.load(std::memory_order_acquire) ? buttons_ : 0,
+        0, 0, bytes);
     size = kMousePayloadBytes;
   } else if (id == kAbsoluteReportId) {
-    encodeAbsoluteXY(static_cast<float>(absolute_x_) / kAbsoluteAxisMax,
-                      absolute_y_, bytes);
+    const bool valid = absolute_snapshot_valid_.load(std::memory_order_acquire);
+    const uint16_t x = valid ? absolute_x_ : kAbsoluteAxisCenter;
+    const uint16_t y = valid ? absolute_y_ : kAbsoluteAxisCenter;
+    encodeAbsoluteXY(static_cast<float>(x) / kAbsoluteAxisMax, y, bytes);
     size = kAbsolutePayloadBytes;
   } else
     return 0;

@@ -11,7 +11,7 @@ cd C:/Users/admin/Documents/FluxRail
 python tests/integration/run_all.py
 ```
 
-执行模块1/2/3、公共集成/transport/protocol/storage/app_storage/io4/motion、七套Web测试、正式Arduino编译及正式ELF描述符检查。失败立即停，结果`tests/integration/build/full_results.json`，日志`build/full/`。仅软件回归可加`--skip-build`，结果不含新正式构建。IO4 timeout专门回归为`python tests/integration/run_io4_timeout_regression.py`；统一run_all目前未单列该专门入口，涉及超时改动应补跑。
+执行模块1/2/3、公共集成/transport/protocol/storage/app_storage/io4/motion、九套Web测试（含组合保存与灵敏度兼容）、正式Arduino编译及正式ELF描述符检查。失败立即停，结果`tests/integration/build/full_results.json`，日志`build/full/`。仅软件回归可加`--skip-build`，结果不含新正式构建。IO4 timeout专门回归为`python tests/integration/run_io4_timeout_regression.py`；统一run_all目前未单列该专门入口，涉及超时改动应补跑。
 
 固定依赖：Python3.12、Unicorn2.1.3、Node>=20、本机Arduino CLI0.35.3、Arduino-Pico6.1.0、ARM GCC16.1.0、TinyUSB3.7.7项目私有适配。Python依赖准备见[模块1测试说明](tests/module1/README.md)；Web无npm install或打包步骤。
 
@@ -23,6 +23,8 @@ python tests/integration/run_all.py
 python tests/integration/compile_firmware.py
 python tests/integration/run_usb_descriptors.py
 ```
+
+**有改动的重新编译先升`FirmwareInfo.h`版本并写[固件升级日志](docs/固件升级日志.md)。**
 
 **每次正式编译成功，交付文件名必须带固件版本号。** 当前入口在UF2身份和源/链接审计通过后，输出`tests/integration/build/releases/<版本>/<UTC导出时间>/FluxRail-<版本>-<UTC导出时间>.uf2`及同名`.elf`；编译目录存在`.bin/.map`时也按同样规则导出。附同名`-manifest.json`（版本、导出时间、文件SHA256及大小）。同一版本反复编译按独立时间目录保留，失败构建不发布成功交付文件；失败复制可能留下`.pending`暂存目录，不作为可用固件。控制台打印带版本文件路径，给用户复制/交接时优先选择这些文件。
 

@@ -39,9 +39,13 @@ bool Acquisition::resume(const common::AcquisitionConfig &c, uint32_t rev,
     if (!hall_.apply(effective, rev))
       return false;
     // 开机及安装generation变化才完整load，不在每个暂停恢复重复全表校验。
-    if ((!applied_ || c.calibration_generation != calibration_generation_) &&
-        c.calibration.valid && !hall_.load(c.calibration))
-      return false;
+    if (c.calibration.valid &&
+        (!applied_ || calibration_reload_ ||
+         c.calibration_generation != calibration_generation_)) {
+      calibration_reload_ = true; // Preserve rollback intent across a partial Resume.
+      if (!hall_.load(c.calibration))
+        return false;
+    }
   }
   if (!knobs_.apply(c.knobs, rev) || !hall_.resume(epoch, hall_discarded_) ||
       !knobs_.resume(epoch, knob_discarded_)) {
@@ -51,6 +55,8 @@ bool Acquisition::resume(const common::AcquisitionConfig &c, uint32_t rev,
   revision_ = rev;
   epoch_ = epoch;
   calibration_generation_ = c.calibration_generation;
+  if (!running)
+    calibration_reload_ = finish_job_ != 0;
   applied_ = true;
   hall_discarded_ = 0;
   for (auto &d : knob_discarded_)
@@ -77,6 +83,10 @@ void Acquisition::control(uint32_t now) {
     case common::CalibrationOp::Start:
       ok = hall_.startCalibration(c.job_id, now, c.magnet_removed, c.left_mm,
                                   c.right_mm);
+      if (ok) {
+        finish_job_ = 0;
+        result_pending_ = false;
+      }
       break;
     case common::CalibrationOp::Reference:
       ok = hall_.captureReference(c.channel, now);
@@ -89,12 +99,18 @@ void Acquisition::control(uint32_t now) {
       break;
     case common::CalibrationOp::Finish:
       ok = hall_.finishSweep(now);
+      if (ok) {
+        finish_job_ = c.job_id;
+        calibration_reload_ = true;
+      }
       break;
     case common::CalibrationOp::Cancel:
       hall_.cancelCalibration();
+      finish_job_ = 0;
+      result_pending_ = false;
       break;
     }
-  reply_ = {c.token, ok};
+  reply_ = {c.token, c.job_id, ok};
   reply_pending_ = true;
 }
 // 核心1合作式服务：模块Sampler各自管理周期和预算，不追赶补采。
@@ -117,13 +133,15 @@ void Acquisition::service(uint32_t now, hall::AdcReader &adc,
   }
   // Completed命令尚未采用时不能发布候选；只在真实sample已替换后复制有效结果。
   const auto &status = hall_.calibrationStatus();
-  if (hall_sampled && status.stage == hall::CalibrationStage::Completed &&
-      status.job_id != result_job_ && hall_.calibration().valid) {
+  if (hall_sampled && finish_job_ && status.job_id == finish_job_ &&
+      status.stage == hall::CalibrationStage::Completed &&
+      hall_.calibration().valid) {
     result_ = {status.job_id, hall_.calibration()};
-    result_job_ = status.job_id;
+    finish_job_ = 0;
     result_pending_ = true;
   }
-  if (result_pending_ && results_.tryPush(result_))
+  if (result_pending_ && result_.job_id == status.job_id &&
+      results_.tryPush(result_))
     result_pending_ = false;
   const uint32_t snapshot_now = adc.nowUs();
   if (snapshot_now - last_snapshot_us_ < 50000)

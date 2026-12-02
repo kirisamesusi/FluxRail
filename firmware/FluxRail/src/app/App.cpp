@@ -11,6 +11,8 @@ namespace fluxrail {
 namespace app {
 namespace {
 App instance;
+constexpr uint8_t kRecoveryRetries = 2;
+constexpr uint32_t kRecoveryBackoffUs = 25000, kCalibrationTimeoutUs = 3000000;
 } // namespace
 App &application() { return instance; }
 App::App() {
@@ -22,6 +24,7 @@ App::App() {
 }
 uint8_t App::prepareUsbBoot(bool force_normal) {
   if (!boot_prepared_) {
+    flash_.probeCapacity();
     store_.load(device_);
     boot_prepared_ = true;
     forced_normal_ = force_normal;
@@ -122,7 +125,8 @@ void App::rebootResponseComplete(bool delivered, uint32_t now) {
   if (!delivered || reboot_phase_ != RebootPhase::WaitResponse) {
     reboot_failed_ = true;
     reboot_phase_ = RebootPhase::Idle;
-    coordinator_.start(requested_, now, true);
+    if (!coordinator_.finishMaintenance(now))
+      prepareRollback(now);
     return;
   }
   if (!usb::usbBackend().quiescent())
@@ -133,7 +137,8 @@ void App::rebootResponseComplete(bool delivered, uint32_t now) {
   } else {
     reboot_failed_ = true;
     reboot_phase_ = RebootPhase::Idle;
-    coordinator_.start(requested_, now, true);
+    if (!coordinator_.finishMaintenance(now))
+      prepareRollback(now);
   }
 }
 void App::serviceReboot(uint32_t now, bool connected) {
@@ -179,6 +184,7 @@ bool App::calibrationCommand(const common::CalibrationCommand &c,
           c.right_mm - c.left_mm >= 1) ||
         !coordinator_.startMaintenance(requested_, now))
       return false;
+    calibration_job_id_ = c.job_id;
     calibration_phase_ = CalibrationPhase::Pausing;
   } else {
     if (!calibration_running_ || c.job_id != calibration_job_id_ ||
@@ -191,7 +197,25 @@ bool App::calibrationCommand(const common::CalibrationCommand &c,
   calibration_started_us_ = now;
   return true;
 }
+void App::abortCalibration() {
+  calibration_abort_job_id_ = calibration_job_id_;
+  calibration_cancel_sent_ = false;
+  calibration_running_ = calibration_ok_ = calibration_finish_wait_ = false;
+  calibration_commit_pending_ = false;
+  calibration_phase_ = CalibrationPhase::Idle;
+}
 void App::serviceCalibration(uint32_t now) {
+  if (!calibration_commit_pending_ && !calibration_abort_job_id_ &&
+      calibrationPending() &&
+      now - calibration_started_us_ >= kCalibrationTimeoutUs) {
+    abortCalibration();
+    prepareRollback(now);
+  }
+  if (calibration_abort_job_id_ && !calibration_cancel_sent_) {
+    common::CalibrationCommand cancel;
+    cancel.job_id = calibration_abort_job_id_;
+    calibration_cancel_sent_ = acquisition_.command(cancel);
+  }
   const auto stage = motion_snapshot_.calibration.stage;
   if (motion_snapshot_.calibration.job_id == calibration_job_id_ &&
       (stage == hall::CalibrationStage::Failed ||
@@ -201,34 +225,38 @@ void App::serviceCalibration(uint32_t now) {
       coordinator_.maintenanceReady() &&
       acquisition_.command(calibration_command_))
     calibration_phase_ = CalibrationPhase::WaitReply;
-  common::CalibrationReply reply;
-  if (calibration_phase_ == CalibrationPhase::WaitReply &&
-      acquisition_.takeReply(reply) &&
-      reply.token == calibration_command_.token) {
-    calibration_ok_ = reply.ok;
-    if (calibration_command_.op == common::CalibrationOp::Start) {
-      calibration_running_ = reply.ok;
-      if (reply.ok)
-        calibration_job_id_ = calibration_command_.job_id;
-      calibration_phase_ = CalibrationPhase::Restoring;
-      if (!coordinator_.finishMaintenance(now)) {
-        calibration_ok_ = false;
+  Acquisition::CalibrationAck reply;
+  if (acquisition_.takeReply(reply)) {
+    if (calibration_abort_job_id_ && !reply.token &&
+        reply.job_id == calibration_abort_job_id_) {
+      calibration_abort_job_id_ = 0;
+    } else if (calibration_phase_ == CalibrationPhase::WaitReply &&
+               reply.job_id == calibration_job_id_ &&
+               reply.token == calibration_command_.token) {
+      calibration_ok_ = reply.ok;
+      if (calibration_command_.op == common::CalibrationOp::Start) {
+        calibration_running_ = reply.ok;
+        calibration_phase_ = CalibrationPhase::Restoring;
+        if (!coordinator_.finishMaintenance(now))
+          prepareRollback(now);
+      } else {
+        if (calibration_command_.op == common::CalibrationOp::Cancel && reply.ok)
+          calibration_running_ = false;
+        calibration_finish_wait_ =
+            calibration_command_.op == common::CalibrationOp::Finish && reply.ok;
         calibration_phase_ = CalibrationPhase::Idle;
       }
-    } else {
-      if (calibration_command_.op == common::CalibrationOp::Cancel)
-        calibration_running_ = false;
-      if (calibration_command_.op == common::CalibrationOp::Finish && reply.ok)
-        calibration_finish_wait_ = true;
-      calibration_phase_ = CalibrationPhase::Idle;
     }
   }
   if (calibration_phase_ == CalibrationPhase::Restoring && coordinator_.ready())
     calibration_phase_ = CalibrationPhase::Idle;
   if (calibration_phase_ == CalibrationPhase::Idle &&
-      acquisition_.takeResult(calibration_result_)) {
+      acquisition_.takeResult(calibration_result_) &&
+      calibration_finish_wait_ &&
+      calibration_result_.job_id == calibration_job_id_) {
     // 仅已采用的合格候选写入唯一DeviceConfig。先RAM完整ACK，之后显式save才写Flash。
     calibration_running_ = false;
+    calibration_finish_wait_ = false;
     candidate_ = device_;
     candidate_.calibration = calibration_result_.calibration;
     candidate_.calibration_generation =
@@ -237,16 +265,9 @@ void App::serviceCalibration(uint32_t now) {
     if (applyDevice(candidate_, now))
       calibration_commit_pending_ = true;
     else {
-      calibration_ok_ = false;
-      calibration_finish_wait_ = false;
+      abortCalibration();
+      prepareRollback(now);
     }
-  }
-  if (calibrationPending() && now - calibration_started_us_ >= 3000000) {
-    calibration_ok_ = false;
-    calibration_finish_wait_ = false;
-    if (coordinator_.maintenanceReady())
-      coordinator_.finishMaintenance(now);
-    calibration_phase_ = CalibrationPhase::Idle;
   }
 }
 void App::serviceMotion(uint32_t now, usb::UsbBackend &hid, bool streaming) {
@@ -268,7 +289,8 @@ void App::serviceMotion(uint32_t now, usb::UsbBackend &hid, bool streaming) {
     hall::Estimate h;
     if (!acquisition_.takeHall(h))
       break;
-    router_.hall(h, now);
+    if (!calibration_finish_wait_)
+      router_.hall(h, now);
   }
   for (uint8_t id = 0; id < 2; ++id) {
     const auto *p = config::find(device_, device_.active_id);
@@ -295,6 +317,36 @@ void App::serviceMotion(uint32_t now, usb::UsbBackend &hid, bool streaming) {
   } sink(hid, device_.revision, coordinator_.epoch());
   router_.service(sink);
 }
+uint8_t App::sensorFaultMask() const {
+  const auto &s = motion_snapshot_;
+  const auto quality = s.hall.quality;
+  uint8_t mask = 0;
+  if (!s.adc_started || !device_.calibration.valid ||
+      quality == hall::Quality::Uncalibrated ||
+      quality == hall::Quality::SamplingError ||
+      quality == hall::Quality::Calibrating || quality == hall::Quality::Suspended)
+    mask |= 1u;
+  if (quality == hall::Quality::WeakField || quality == hall::Quality::Saturated ||
+      quality == hall::Quality::OffCurve || quality == hall::Quality::Ambiguous)
+    mask |= 2u;
+  for (uint8_t i = 0; i < 2; ++i)
+    if (!s.ssi_started || !s.knobs[i].valid)
+      mask |= uint8_t(1u << (i + 2));
+  return mask;
+}
+protocol::RoutingDiagnostics App::routingDiagnostics() const {
+  const auto &stats = router_.stats();
+  protocol::RoutingDiagnostics out;
+  for (uint8_t i = 0; i < 2; ++i) {
+    out.owners[i] = router_.owner(i);
+    out.switches[i] = stats.switches[i];
+    out.discarded[i] = stats.discarded[i];
+    out.discarded_abs[i] = stats.discarded_absolute[i];
+  }
+  out.queue_full = stats.queue_full;
+  out.hall_superseded = stats.hall_superseded;
+  return out;
+}
 const char *App::maintenancePhase() const {
   if (reboot_phase_ != RebootPhase::Idle)
     return "rebooting";
@@ -305,6 +357,128 @@ const char *App::maintenancePhase() const {
   if (save_written_)
     return "restoring";
   return coordinator_.maintenanceReady() ? "writing" : "pausing";
+}
+void App::prepareRollback(uint32_t now) {
+  if (!calibration_abort_job_id_ &&
+      (calibration_running_ || calibrationPending()))
+    abortCalibration();
+  device_pending_ = hid_profile_pending_ = calibration_commit_pending_ =
+      calibration_finish_wait_ = false;
+  requested_ = config::activeRuntime(device_);
+  coordinator_.setAcquisition(common::acquisitionConfig(device_));
+  coordinator_.fail(false);
+  resync_pending_ = false;
+  recovery_ = Recovery::RollbackPending;
+  recovery_since_us_ = now;
+}
+void App::serviceDeferredRelease(usb::UsbBackend &hid) {
+  if (hid.transportFaulted()) {
+    hid.clearTransportFault();
+    release_step_ = 0;
+  }
+  if (release_step_ == 0) {
+    if (hid.usesPhysical()) {
+      if (hid.tryPhysicalState(0))
+        release_step_ = 2;
+    } else if (hid.tryKeyboard({})) {
+      release_step_ = 1;
+    }
+    return;
+  }
+  if (release_step_ == 1) {
+    if (hid.tryMouseButtons(0))
+      release_step_ = 2;
+    return;
+  }
+  if (!coordinator_.ready() || deferred_resync_used_ || !hid.outputsComplete())
+    return;
+  const auto *profile = config::find(device_, device_.active_id);
+  if (profile && hid.setProfile(*profile, requested_.revision)) {
+    deferred_resync_used_ = true;
+    resync_pending_ = true;
+    recovery_ = Recovery::None;
+  }
+}
+void App::serviceConfiguration(uint32_t now, usb::UsbBackend &hid,
+                               bool connected) {
+  const bool maintenance = save_pending_ || reboot_phase_ != RebootPhase::Idle ||
+                           calibration_phase_ == CalibrationPhase::Pausing ||
+                           calibration_phase_ == CalibrationPhase::Restoring ||
+                           (calibration_phase_ == CalibrationPhase::WaitReply &&
+                            calibration_command_.op == common::CalibrationOp::Start);
+  if (recovery_ == Recovery::Stopped) {
+    if (connected)
+      serviceDeferredRelease(hid);
+    return;
+  }
+  bool started = false;
+  if (recovery_ == Recovery::RollbackPending) {
+    if (calibration_abort_job_id_ && now - recovery_since_us_ < 100000)
+      return;
+    started = coordinator_.startRollback(requested_, now);
+    recovery_ = started ? Recovery::Rollback : Recovery::Stopped;
+    release_step_ = 0;
+  } else if (recovery_ == Recovery::Backoff) {
+    if (now - recovery_since_us_ < kRecoveryBackoffUs * recovery_retries_)
+      return;
+    started = coordinator_.retry(now);
+    if (!started) {
+      prepareRollback(now);
+      return;
+    }
+    recovery_ = Recovery::Retry;
+  } else if (!maintenance && recovery_ == Recovery::None) {
+    if (hid.transportFaulted() && coordinator_.busy())
+      coordinator_.fail(false);
+    if (!coordinator_.busy() &&
+        (!coordinator_.hasApplied() || (connected &&
+         (hid.transportFaulted() || acquisition_.recoveryNeeded() ||
+          router_.faulted() ||
+          bridge_.producer_fault_epoch.load(std::memory_order_acquire) ==
+              coordinator_.epoch()))))
+      resync_pending_ = true;
+    if (resync_pending_ && !coordinator_.busy() && !coordinator_.failed()) {
+      started = coordinator_.start(requested_, now);
+      if (started)
+        resync_pending_ = false;
+    }
+  }
+  if (started) {
+    hid_profile_pending_ = true;
+    hid.clearTransportFault();
+    ++stats_.recoveries;
+  }
+  if (hid_profile_pending_ && coordinator_.restoring()) {
+    const auto &snapshot = device_pending_ ? candidate_ : device_;
+    const auto *profile = config::find(snapshot, snapshot.active_id);
+    if ((!profile || !hid.startupOk()) && recovery_ != Recovery::Rollback)
+      coordinator_.fail(true);
+    else if (profile && hid.setProfile(*profile, requested_.revision))
+      hid_profile_pending_ = false;
+  }
+  coordinator_.service(now, hid, !hid_profile_pending_, connected);
+  if (coordinator_.failed()) {
+    if (recovery_ == Recovery::Rollback) {
+      recovery_ = Recovery::Stopped;
+      hid_profile_pending_ = resync_pending_ = false;
+    } else if (maintenance || coordinator_.rejected() ||
+               recovery_retries_ == kRecoveryRetries) {
+      prepareRollback(now);
+    } else {
+      ++recovery_retries_;
+      recovery_since_us_ = now;
+      recovery_ = Recovery::Backoff;
+    }
+  } else if (coordinator_.ready()) {
+    recovery_retries_ = 0;
+    if (coordinator_.outputsDeferred()) {
+      recovery_ = Recovery::Stopped;
+      hid_profile_pending_ = resync_pending_ = false;
+    } else {
+      recovery_ = Recovery::None;
+      deferred_resync_used_ = false;
+    }
+  }
 }
 void App::serviceCore0() {
   const uint32_t entered = micros();
@@ -322,41 +496,21 @@ void App::serviceCore0() {
       motion_snapshot_ = snapshot;
     }
     serviceCalibration(now);
-    if (!save_pending_ && reboot_phase_ == RebootPhase::Idle && link_observed &&
-        connected != was_connected_) {
+    if (link_observed && connected != was_connected_) {
       // 断连立即要求核心1停旧流；重连总是新epoch，不补离线动作。
-      if (coordinator_.start(requested_, now, true))
-        ++stats_.recoveries;
       if (!connected)
         hid.disconnect();
       was_connected_ = connected;
-    }
-    const uint32_t fault =
-        bridge_.producer_fault_epoch.load(std::memory_order_acquire);
-    if (!save_pending_ && reboot_phase_ == RebootPhase::Idle &&
-        hid.transportFaulted()) {
-      if (coordinator_.start(requested_, now, true)) {
-        hid.clearTransportFault();
-        ++stats_.recoveries;
+      if (recovery_ == Recovery::Stopped) {
+        recovery_ = Recovery::None;
+        recovery_retries_ = 0;
+        if (coordinator_.failed())
+          prepareRollback(now);
       }
-    } else if (!save_pending_ && reboot_phase_ == RebootPhase::Idle &&
-               (((acquisition_.recoveryNeeded() || router_.faulted()) &&
-                 !coordinator_.busy()) ||
-                (fault != 0 && fault == coordinator_.epoch() &&
-                 !coordinator_.busy()) ||
-                (connected && !coordinator_.busy() &&
-                 (coordinator_.failed() || !coordinator_.ready())))) {
-      if (coordinator_.start(requested_, now))
-        ++stats_.recoveries;
+      deferred_resync_used_ = false;
+      resync_pending_ = true;
     }
-    if (hid_profile_pending_) {
-      const auto &snapshot = device_pending_ ? candidate_ : device_;
-      const auto *profile = config::find(snapshot, snapshot.active_id);
-      if (profile && hid.setProfile(*profile, requested_.revision))
-        hid_profile_pending_ = false;
-    }
-    if (!hid_profile_pending_)
-      coordinator_.service(now, hid);
+    serviceConfiguration(now, hid, connected);
     if (device_pending_ && coordinator_.ready() &&
         coordinator_.appliedConfig().revision == candidate_.revision) {
       device_ = candidate_;
@@ -384,7 +538,7 @@ void App::serviceCore0() {
         save_result_ = config::SaveResult::VerifyFailed;
       }
     }
-    if (connected && coordinator_.ready() && !save_pending_ &&
+    if (connected && ready() && !save_pending_ &&
         reboot_phase_ == RebootPhase::Idle) {
       // 至多移交八条边沿；本地mapper背压则保留公共队列头，先服务USB。
       for (uint8_t i = 0; i < 8; ++i) {
@@ -408,27 +562,28 @@ void App::serviceCore0() {
         if (result == keyboard::IngressResult::Backpressure)
           break;
         if (result == keyboard::IngressResult::NeedsResync) {
-          coordinator_.start(requested_, now);
+          resync_pending_ = true;
           break;
         }
         bridge_.edges.pop();
         if (result != keyboard::IngressResult::Accepted)
           ++stats_.invalid_edges;
       }
-      if (!coordinator_.busy() && !hid.usesPhysical())
+      if (ready() && !hid.usesPhysical())
         mapper_.service(now, hid);
     }
   }
   serviceMotion(now, hid,
-                connected && coordinator_.ready() && !save_pending_ &&
+                connected && ready() && !save_pending_ &&
                     reboot_phase_ == RebootPhase::Idle &&
+                    !calibration_abort_job_id_ &&
                     calibration_phase_ == CalibrationPhase::Idle);
   // CDC is serviced after reliable input/USB work, with fixed per-loop byte
   // budgets.
   if (hid.hasCdc())
     protocol_.service(now, cdc_, *this);
   serviceReboot(now, connected);
-  hid.service(now, coordinator_.ready() && !save_pending_ &&
+  hid.service(now, ready() && !save_pending_ &&
                        reboot_phase_ == RebootPhase::Idle);
   leds_.service(now);
   if (leds_.faulted())

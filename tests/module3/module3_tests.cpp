@@ -1,9 +1,13 @@
 #include "knobs/KnobModule.h"
 #include "knobs/KnobSampler.h"
 #include "knobs/AppPushSink.h"
+#ifdef MODULE3_TEST_SSI
+#include "knobs/Mt6701SsiRp2040.h"
+#include <hardware/spi.h>
+#endif
 #include <stddef.h>
 using namespace fluxrail::knobs;
-// 原始C++以ARM指令运行；合成帧只用于算法验证，不模拟实际SSI/双核/USB。
+// 原始C++以ARM指令运行；合成帧与SPI替身不代表电气、双核或USB实测。
 extern "C" void *memset(void *dst, int value, size_t count) {
   auto p = static_cast<unsigned char *>(dst);
   for (size_t i = 0; i < count; ++i) p[i] = static_cast<unsigned char>(value);
@@ -39,6 +43,75 @@ static Sample frame(uint16_t angle, uint32_t now, uint32_t seq, uint8_t status =
   return s;
 }
 static Settings enabled(uint8_t id = 0) { Settings s=defaults(id); s.enabled=true; return s; }
+#ifdef MODULE3_TEST_SSI
+extern "C" int test_ssi_rx_pullups_disconnect_and_zero() {
+  Mt6701SsiRp2040 ssi;
+  CHECK(ssi.begin());
+  const auto &push1 = ssi_test::pins[19];
+  CHECK(!push1.output && push1.pull_down && !push1.used_as_spi);
+  CHECK(crc6(0x3ffffu) == 0x0eu);
+  spi_inst_t *const buses[] = {spi1, spi0};
+  for (uint8_t id = 0; id < kKnobCount; ++id) {
+    auto &bus = *buses[id];
+    CHECK(ssi_test::pins[bus.rx].pull_up && !ssi_test::pins[bus.rx].output);
+    bus.connected = false;
+    Sample s;
+    CHECK(ssi.read(id, s));
+    CHECK(s.transport_ok && s.frame == 0xffffffu);
+    CHECK(decode(s).quality == Quality::CrcError && !decode(s).crc_ok);
+    bus.connected = true;
+    bus.frame = 0;
+    CHECK(ssi.read(id, s) && s.frame == 0);
+    const auto zero = decode(s);
+    CHECK(zero.quality == Quality::Valid && zero.angle == 0 && zero.crc_ok && zero.field_ok);
+  }
+  return 0;
+}
+
+extern "C" int test_ssi_cs_high_interval_is_per_axis_and_wraps() {
+  ssi_test::now_us = 0xfffffff7u;
+  Mt6701SsiRp2040 ssi;
+  CHECK(ssi.begin());
+  auto &cs1 = ssi_test::pins[13];
+  auto &cs2 = ssi_test::pins[17];
+  Sample s;
+  CHECK(ssi.read(0, s));
+  const uint32_t high1 = cs1.high_since_us;
+  CHECK(ssi.read(1, s));
+  CHECK(cs2.low_since_us == high1); // 第二轴片选已空闲足够久，无需等第一轴。
+  CHECK(ssi.read(0, s));
+  CHECK(cs1.low_since_us < high1 && cs1.low_since_us - high1 >= 3);
+  const uint32_t next_high1 = cs1.high_since_us;
+  CHECK(ssi.read(0, s));
+  CHECK(cs1.low_since_us - next_high1 >= 3);
+  CHECK(s.span_us == 2 && s.timestamp_us == cs1.low_since_us + 1);
+  return 0;
+}
+
+extern "C" int test_ssi_timeout_deselects_before_reset_and_restores_idle_clock() {
+  Mt6701SsiRp2040 ssi;
+  CHECK(ssi.begin());
+  CHECK(spi1->init_pins_idle && spi0->init_pins_idle);
+  auto &cs = ssi_test::pins[13];
+  auto &sck = ssi_test::pins[14];
+  spi1->stall = true;
+  Sample s;
+  CHECK(!ssi.read(0, s) && !s.transport_ok && s.span_us == 100);
+  CHECK(spi1->deinit_calls == 1 && spi1->deinit_pins_idle && spi1->init_calls == 1);
+  CHECK(cs.level && sck.function == GPIO_FUNC_SIO && sck.output && sck.level);
+  CHECK(spi0->deinit_calls == 0 && ssi.stats().timeouts[0] == 1 && ssi.stats().timeouts[1] == 0);
+  const uint32_t last_high = cs.high_since_us;
+  spi1->stall = false;
+  CHECK(ssi.read(0, s) && s.transport_ok);
+  CHECK(spi1->init_calls == 2 && spi1->init_pins_idle && spi1->mode_set);
+  CHECK(sck.function == GPIO_FUNC_SPI && cs.low_since_us - sck.function_since_us >= 2);
+  CHECK(cs.low_since_us - last_high >= 3 && !ssi_test::pins[19].used_as_spi);
+  CHECK(ssi.read(0, s) && spi1->init_calls == 2);
+  CHECK(ssi.read(1, s) && spi0->init_calls == 1);
+  return 0;
+}
+#endif
+
 extern "C" int test_crc_and_status() {
   CHECK(crc6(0) == 0); CHECK(crc6(1) == 3); CHECK(crc6(0x20000) == referenceCrc(0x20000));
   for (uint32_t p = 0; p < 0x40000; p += 127) CHECK(crc6(p) == referenceCrc(p));
@@ -93,11 +166,74 @@ extern "C" int test_ambiguity_speed_and_time_wrap() {
   auto out=m.sample(frame(8192,500,1),0,1);CHECK(!out.valid&&out.quality==Quality::Ambiguous);
   out=m.sample(frame(8193,1000,2),0,1);CHECK(!out.valid&&out.quality==Quality::Ambiguous); // 允许转速*dt已>=半圈。
   s.max_turns_per_second=1;CHECK(m.apply(s,2));m.sample(frame(0,0,0),0,1);
-  CHECK(m.sample(frame(9,500,1),0,1).quality==Quality::Ambiguous); // 可信速度边界8.192ticks。
+  out=m.sample(frame(9,500,1),0,1);CHECK(out.valid&&out.delta_ticks==9); // 8.192ticks加1tick量化余量。
+  CHECK(m.sample(frame(19,1000,2),0,1).quality==Quality::Ambiguous);
   CHECK(m.apply(enabled(),3));m.sample(frame(16380,0xfffffff0u,0xffffffffu),0,1);
   out=m.sample(frame(4,484,0),0,1);CHECK(out.valid&&out.delta_ticks==8);
-  CHECK(m.stats().max_interval_us>=500);CHECK(out.raw_ticks==8);
+  CHECK(m.stats().max_interval_us>=500);CHECK(out.raw_ticks==17);
   out=m.sample(frame(5,484,1),0,1);CHECK(!out.valid&&out.quality==Quality::Gap);
+  return 0;
+}
+
+extern "C" int test_low_speed_one_tick_and_strict_half_turn() {
+  KnobMotion m;
+  auto s = enabled();
+  s.max_turns_per_second = 0.01;
+  CHECK(m.apply(s, 1));
+  CHECK(m.sample(frame(16383, 0, 0), 0, 1).quality == Quality::Reference);
+  auto out = m.sample(frame(0, 500, 1), 0, 1);
+  CHECK(out.valid && out.delta_ticks == 1 && near(out.delta_counts, 1.0 / 16));
+  out = m.sample(frame(16383, 1000, 2), 0, 1);
+  CHECK(out.valid && out.delta_ticks == -1 && near(out.delta_counts, -1.0 / 16));
+  out = m.sample(frame(1, 1500, 3), 0, 1);
+  CHECK(!out.valid && out.quality == Quality::Ambiguous && out.raw_ticks == 0);
+
+  s.max_turns_per_second = 499.99; // 1000us内略低于半圈，量化余量足以触及半圈。
+  CHECK(m.apply(s, 2));
+  m.sample(frame(0, 0, 0), 0, 1);
+  out = m.sample(frame(8192, 1000, 1), 0, 1);
+  CHECK(!out.valid && out.quality == Quality::Ambiguous && out.raw_ticks == 0);
+
+  s.max_turns_per_second = 500; // 允许转速在1000us内恰为半圈，即使观测位移为1tick也拒绝。
+  CHECK(m.apply(s, 3));
+  m.sample(frame(0, 0, 0), 0, 1);
+  out = m.sample(frame(1, 1000, 1), 0, 1);
+  CHECK(!out.valid && out.quality == Quality::Ambiguous && out.raw_ticks == 0);
+  return 0;
+}
+
+extern "C" int test_crc_gap_discards_signed_tail_and_preserves_short_reference() {
+  for (int direction = -1; direction <= 1; direction += 2) {
+    KnobMotion m;
+    auto s = enabled();
+    s.filter_tau_us = 1500;
+    CHECK(m.apply(s, 1));
+    m.sample(frame(100, 0, 0), 0, 1);
+    auto out = m.sample(frame(100 + direction * 16, 500, 1), 0, 1);
+    CHECK(out.valid && near(out.delta_counts, direction * 4.0 / 16));
+
+    auto bad = frame(100, 1000, 2);
+    bad.frame ^= 1;
+    out = m.sample(bad, 0, 1);
+    CHECK(out.quality == Quality::CrcError && !out.valid && out.delta_counts == 0);
+    CHECK(near(m.stats().filter_discarded_ticks, direction * 12.0));
+    bad.timestamp_us = 1500;
+    ++bad.sequence;
+    m.sample(bad, 0, 1);
+    CHECK(near(m.stats().filter_discarded_ticks, direction * 12.0));
+
+    out = m.sample(frame(100 + direction * 24, 2000, 4), 0, 1);
+    CHECK(out.valid && out.delta_ticks == direction * 8 && out.raw_ticks == direction * 24);
+    CHECK(near(out.delta_counts, direction * 4.0 / 16) && m.stats().reacquire == 1);
+
+    bad.timestamp_us = 4500;
+    bad.sequence = 5;
+    m.sample(bad, 0, 1);
+    CHECK(near(m.stats().filter_discarded_ticks, direction * 16.0));
+    out = m.sample(frame(100, 5000, 6), 0, 1);
+    CHECK(out.quality == Quality::Reference && out.delta_counts == 0 && out.raw_ticks == direction * 24);
+    CHECK(m.stats().crc_errors == 3 && m.stats().reacquire == 2);
+  }
   return 0;
 }
 extern "C" int test_fraction_filter_activity_and_config() {
@@ -163,6 +299,61 @@ struct Sink final : PushSink {
     states[id-10]=down;++calls[id-10];return accept;
   }
 };
+
+extern "C" int test_push_unknown_at_candidate_start_uses_long_window() {
+  PushFilter push;
+  PushSettings settings;
+  settings.enabled = true;
+  settings.rearm_us = 500;
+  settings.press_us = 500;
+  settings.rotating_press_us = 1500;
+  push.apply(settings);
+  CHECK(!push.sample(frame(0, 0, 0), false));
+  CHECK(!push.sample(frame(0, 500, 1), false));
+  CHECK(!push.sample(frame(0, 1000, 2, 4, true), false, false));
+  CHECK(!push.sample(frame(0, 1500, 3, 4, true), false));
+  CHECK(!push.sample(frame(0, 2000, 4, 4, true), false));
+  CHECK(push.sample(frame(0, 2500, 5, 4, true), false));
+  return 0;
+}
+
+extern "C" int test_push_module_extends_press_on_angle_gap_or_ambiguity() {
+  const Quality cases[] = {Quality::Valid, Quality::Gap, Quality::Ambiguous};
+  for (const auto quality : cases) {
+    KnobModule m;
+    Sink sink;
+    Settings settings[2] = {enabled(), enabled(1)};
+    settings[0].max_gap_us = 500;
+    settings[0].push.enabled = true;
+    settings[0].push.rearm_us = 500;
+    settings[0].push.press_us = 1000;
+    settings[0].push.rotating_press_us = 2500;
+    CHECK(m.apply(settings, 1));
+    Discarded discarded[2]{};
+    CHECK(m.resume(1, discarded));
+    m.sample(0, frame(0, 0, 0), sink);
+    CHECK(m.latest(0).quality == Quality::Reference && !sink.states[0]);
+    m.sample(0, frame(0, 500, 1), sink);
+    m.sample(0, frame(0, 1000, 2, 4, true), sink);
+    CHECK(m.latest(0).valid && !m.latest(0).active && !sink.states[0]);
+
+    const uint16_t angle = quality == Quality::Ambiguous ? 8192 : 0;
+    const uint32_t now = quality == Quality::Gap ? 2000 : 1500;
+    m.sample(0, frame(angle, now, 3, 4, true), sink);
+    CHECK(m.latest(0).quality == quality && !sink.states[0]);
+    CHECK(m.latestPush(0).crc_ok && m.latestPush(0).field_ok && !m.latestPush(0).rotating);
+
+    const uint32_t confirmed_us = quality == Quality::Valid ? 2000 : 3500;
+    for (uint32_t t = now + 500, seq = 4; t <= confirmed_us; t += 500, ++seq) {
+      m.sample(0, frame(angle, t, seq, 4, true), sink);
+      CHECK(m.latest(0).valid && !m.latest(0).active);
+      CHECK(sink.states[0] == (t == confirmed_us));
+    }
+    CHECK(m.latestPush(0).filtered_down && m.pushStats(0).presses == 1);
+  }
+  return 0;
+}
+
 extern "C" int test_dual_queues_order_backpressure_and_resume() {
   KnobModule m; Sink sink;Settings s[2]={enabled(),enabled(1)};Discarded discarded[2]{};
   CHECK(m.apply(s,1));CHECK(m.resume(1,discarded));Motion a,b;
@@ -268,5 +459,27 @@ extern "C" int test_push_snapshot_on_pause_and_overflow() {
   for(uint32_t i=71;i<77;++i)m.sample(0,frame(0,i*500,i,4,true),sink);
   CHECK(m.latestPush(0).filtered_down&&sink.states[0]);m.pause(sink,39000);
   CHECK(!m.latestPush(0).filtered_down&&!sink.states[0]&&!m.latest(0).valid);
+  return 0;
+}
+
+// Same Web scale as Hall; physical increments/activity stay gain independent.
+extern "C" int test_web_sensitivity_scale() {
+  for (int tenth = 10; tenth <= 100; ++tenth) {
+    for (uint8_t id = 0; id < 2; ++id) {
+      for (int inverted = 0; inverted < 2; ++inverted) {
+        KnobMotion m; auto s = enabled(id);
+        s.gain = static_cast<double>(tenth) / 50.0;
+        s.invert = inverted != 0; CHECK(m.apply(s, 1));
+        CHECK(!m.sample(frame(0, 0, 0), id, 1).valid);
+        const auto out = m.sample(frame(256, 500, 1), id, 1);
+        CHECK(out.valid && out.delta_ticks == 256 && out.active);
+        CHECK(near(out.raw_turns, 1.0 / 64));
+        const double signed_gain = s.invert ? -s.gain : s.gain;
+        CHECK(near(out.scaled_turns, signed_gain / 64));
+        CHECK(near(out.delta_counts, 16 * signed_gain));
+        CHECK(out.axis == (id == 0 ? Axis::X : Axis::Y));
+      }
+    }
+  }
   return 0;
 }

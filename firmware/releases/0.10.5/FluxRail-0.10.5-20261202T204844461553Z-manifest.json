@@ -1,0 +1,23 @@
+{
+  "firmware_version": "0.10.5",
+  "export_time_utc": "20261202T204844461553Z",
+  "files": {
+    "FluxRail-0.10.5-20261202T204844461553Z.uf2": {
+      "sha256": "582fd189a3b6bb53ccd9446ce7537040e600821735fc39e457f958e71656cce0",
+      "bytes": 354816
+    },
+    "FluxRail-0.10.5-20261202T204844461553Z.elf": {
+      "sha256": "ab86c2c4eb4db309e8e634281d4d834b850c1fe1bc1e5f15c0a570a24be3b80f",
+      "bytes": 2910352
+    },
+    "FluxRail-0.10.5-20261202T204844461553Z.bin": {
+      "sha256": "294cea99b61e84319c5a4d5fb715be33e4c7746cbb75f40bc08a495aefcec7a0",
+      "bytes": 177320
+    },
+    "FluxRail-0.10.5-20261202T204844461553Z.map": {
+      "sha256": "8fb5274a8dafd91bf37aaacefcf09734ec13024e28fe5eae182818d3de03028f",
+      "bytes": 1888083
+    }
+  },
+  "uploaded": false
+}

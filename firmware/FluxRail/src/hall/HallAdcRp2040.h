@@ -12,7 +12,14 @@ public:
   bool read12(uint8_t channel, uint16_t &raw) override;
 
 private:
-  bool conversion(uint16_t &raw);
+  enum class Conversion : uint8_t { Ok, Timeout, Error };
+  enum class Recovery : uint8_t { Idle, ResetDone, Ready, Retry };
+  Conversion conversion(uint16_t &raw);
+  void recordTimeout();
+  bool serviceRecovery();
+  uint32_t recovery_started_us_ = 0;
+  uint8_t consecutive_timeouts_ = 0;
+  Recovery recovery_ = Recovery::Idle;
   bool begun_ = false;
 };
 } // namespace hall

@@ -1,4 +1,4 @@
-"""编译模块3原始C++并以ARM指令执行测试；不模拟USB主机或RP2040外设。
+"""编译模块3原始C++并以ARM指令执行测试；SSI使用替身外设，不模拟USB主机。
 执行器沿用tests/module1/run_tests.py的ELF/Unicorn方式，独立输出到module3/build。
 工具链与Unicorn均固定版本。--compile-only只做全部6个翻译单元编译。
 """
@@ -37,9 +37,12 @@ def main():
     parser.add_argument("--skip-hardware", action="store_true", help="test-specific mock headers must not shadow real SDK")
     parser.add_argument("--build-dir", type=Path, default=BUILD)
     args = parser.parse_args()
+    stubs = HERE / "ssi_stubs"
     tracked = list((SRC / "knobs").glob("*.cpp")) + list((SRC / "knobs").glob("*.h"))
     tracked += [SRC/name for name in ["board/BoardConfig.h", "common/InputTypes.h", "realtime/SpscQueue.h"]]
     tracked += [args.test_source, Path(__file__).resolve()]
+    if not args.skip_hardware and not args.compile_only:
+        tracked += sorted(stubs.rglob("*.h"))
     before = {p.resolve().relative_to(ROOT).as_posix():hashlib.sha256(p.read_bytes()).hexdigest() for p in tracked}
     build = args.build_dir.resolve()
     pure = PURE + args.extra_source
@@ -73,7 +76,12 @@ def main():
     if unicorn.__version__ != "2.1.3":
         raise SystemExit("Expected unicorn==2.1.3")
     tests_obj = build / "module3_tests.o"
-    run(base + ["-ffreestanding", "-fno-builtin", "-c", args.test_source, "-o", tests_obj])
+    ssi_sim = ["-I" + str(stubs), "-DMODULE3_TEST_SSI"] if hardware else []
+    for name in hardware:
+        obj = build / (Path(name).stem + "_sim.o")
+        run(base + ssi_sim + ["-c", SRC / name, "-o", obj])
+        objects.append(obj)
+    run(base + ssi_sim + ["-ffreestanding", "-fno-builtin", "-c", args.test_source, "-o", tests_obj])
     elf = build / "module3_tests.elf"
     run(base + ["-nostdlib", "-Wl,-Ttext=0x10000", "-Wl,-Tdata=0x20000000", "-Wl,-e,0x10000", *objects, tests_obj, "-lgcc", "-o", elf])
     symbols = subprocess.check_output([str(args.tools / "arm-none-eabi-nm.exe"), "-n", str(elf)], text=True)
@@ -118,7 +126,7 @@ def main():
         count = struct.unpack("<I", machine.mem_read(checks_addr, 4))[0]
         results.append({"test": name, "completed": completed, "passed": result == 0 and completed, "failed_cpp_line": result if result and completed else None, "checks": count})
         print(("PASS: " if results[-1]["passed"] else "FAIL: ") + name + f" ({count} checks, failure line {result if completed else 'execution limit'})", flush=True)
-    report = {"validation": "ARM instruction simulation of original module C++", "compiler": subprocess.check_output([str(compiler), "--version"], text=True).splitlines()[0], "core": "Arduino-Pico 6.1.0", "unicorn": unicorn.__version__, "hardware_tested": False, "game_tested": False, "instruction_limit": args.instruction_limit, "source_sha256": before,
+    report = {"validation": "ARM instruction simulation of original module C++", "compiler": subprocess.check_output([str(compiler), "--version"], text=True).splitlines()[0], "core": "Arduino-Pico 6.1.0", "unicorn": unicorn.__version__, "ssi_peripheral_stubs": bool(hardware), "hardware_tested": False, "game_tested": False, "instruction_limit": args.instruction_limit, "source_sha256": before,
               "source_drift": [name for name, digest in before.items() if hashlib.sha256((ROOT/name).read_bytes()).hexdigest()!=digest],
               "object_size_bytes": dict(zip(["Sample", "Motion", "Settings", "KnobModule", "KnobMotion", "PushFilter"], struct.unpack("<6I", machine.mem_read(layout_addr, 24)))) if layout_addr is not None else {}, "results": results}
     (build / "simulation_results.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")

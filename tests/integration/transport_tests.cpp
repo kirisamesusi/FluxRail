@@ -1,4 +1,5 @@
 #include "usb/NormalHid.h"
+#include "usb/UsbBackend.h"
 #include <stddef.h>
 using namespace fluxrail;
 extern "C" void *memset(void *d, int v, size_t n) {
@@ -268,5 +269,186 @@ extern "C" int test_absolute_xy_async_failure_restore_without_new_motion() {
   usb::HidStats stats;
   CHECK(hid.readStats(stats) && stats.failed==1 && stats.mouse_submitted==3);
   CHECK(mockusb::unlocked_access==0);
+  return 0;
+}
+// ---- Wave 2B: reportFailed()作废控制读快照 ----
+// GET_REPORT/控制读不得把传输失败前的“按下/坐标”当作当前状态返回；
+// 必须回到全释放态，直到后续一次成功提交重新建立有效快照。
+static bool allZero(const uint8_t *b, uint16_t n) {
+  for (uint16_t i = 0; i < n; ++i)
+    if (b[i])
+      return false;
+  return true;
+}
+static bool sameBytes(const uint8_t *a, const uint8_t *b, uint16_t n) {
+  for (uint16_t i = 0; i < n; ++i)
+    if (a[i] != b[i])
+      return false;
+  return true;
+}
+// 控制读不取USB互斥锁；统一读取四个视图：键盘、相对鼠标、绝对鼠标。
+struct ControlViews {
+  uint8_t kb[29]{}, rel[5]{}, abs[5]{};
+  uint16_t kbn = 0, reln = 0, absn = 0;
+};
+static void readViews(usb::NormalHid &hid, ControlViews &v) {
+  v = ControlViews{};
+  v.kbn = hid.getKeyboard(0, HID_REPORT_TYPE_INPUT, v.kb, sizeof(v.kb));
+  v.reln = hid.getMouse(1, HID_REPORT_TYPE_INPUT, v.rel, sizeof(v.rel));
+  v.absn = hid.getMouse(2, HID_REPORT_TYPE_INPUT, v.abs, sizeof(v.abs));
+}
+extern "C" int test_transport_report_failed_invalidates_control_read_snapshots() {
+  auto &hid = usb::normalHid();
+  CHECK(hid.configureBeforeConnect());
+  // 未提交任何报告：绝对视图是居中坐标，键盘/相对视图全零。
+  ControlViews center;
+  readViews(hid, center);
+  CHECK(center.kbn == 29 && center.reln == 5 && center.absn == 5);
+  CHECK(allZero(center.kb, 29) && allZero(center.rel, 5));
+  CHECK(center.abs[0] == 0 && center.abs[2] == 64 && center.abs[4] == 64);
+  // 三类状态各提交一次成功报告，控制读返回真实的“按下/偏移”。
+  common::KeyboardState state;
+  state.keys[0] = 0x10;
+  state.modifiers = 2;
+  CHECK(hid.tryKeyboard(state));
+  complete(0);
+  CHECK(hid.tryMouseButtons(5));
+  complete(1);
+  CHECK(hid.setAbsoluteMode(true));
+  CHECK(hid.tryAbsolute(0.25f, 64));
+  complete(1);
+  ControlViews live;
+  readViews(hid, live);
+  CHECK(live.kb[0] == 2 && live.kb[1] == 0x10);
+  CHECK(live.rel[0] == 5);
+  CHECK(!sameBytes(live.abs, center.abs, 5) && live.abs[0] == 0);
+  // 键盘端点异步失败：只作废键盘视图；鼠标两个视图不受影响。
+  __usb_mutex.locked = true;
+  tud_hid_report_failed_cb(0, HID_REPORT_TYPE_INPUT, nullptr, 29);
+  __usb_mutex.locked = false;
+  mockusb::endpoints[0].ready = true;
+  CHECK(hid.transportFaulted());
+  ControlViews after;
+  readViews(hid, after);
+  CHECK(after.kbn == 29 && allZero(after.kb, 29));
+  CHECK(sameBytes(after.rel, live.rel, 5) && sameBytes(after.abs, live.abs, 5));
+  // 同步被拒绝的提交不算“成功提交”：视图仍保持全释放。
+  hid.clearTransportFault();
+  mockusb::reject_next = true;
+  CHECK(!hid.tryKeyboard(state));
+  readViews(hid, after);
+  CHECK(allZero(after.kb, 29));
+  // 成功提交后恢复为本次提交的状态。
+  CHECK(hid.tryKeyboard(state));
+  readViews(hid, after);
+  CHECK(sameBytes(after.kb, live.kb, 29));
+  complete(0);
+  // 鼠标端点失败：相对与绝对两个视图一起作废（二者共用同一端点）。
+  hid.reportFailed(1);
+  CHECK(hid.transportFaulted());
+  mockusb::endpoints[1].ready = true;
+  readViews(hid, after);
+  CHECK(allZero(after.rel, 5));
+  CHECK(sameBytes(after.abs, center.abs, 5)); // 绝对释放态=居中且按钮位为0。
+  CHECK(sameBytes(after.kb, live.kb, 29));     // 键盘不受鼠标失败影响。
+  // 绝对状态幂等重发只恢复绝对视图，不会凭空恢复相对按钮状态。
+  hid.clearTransportFault();
+  hid.service(true);
+  readViews(hid, after);
+  CHECK(sameBytes(after.abs, live.abs, 5) && allZero(after.rel, 5));
+  complete(1);
+  // 相对视图要等到tryMouseButtons成功才恢复。
+  mockusb::reject_next = true;
+  CHECK(!hid.tryMouseButtons(2));
+  readViews(hid, after);
+  CHECK(allZero(after.rel, 5));
+  CHECK(hid.tryMouseButtons(2));
+  readViews(hid, after);
+  CHECK(after.rel[0] == 2);
+  complete(1);
+  // 再次失败后，绝对模式下的tryAbsolute也能重新建立绝对视图（不依赖service）。
+  hid.reportFailed(1);
+  mockusb::endpoints[1].ready = true;
+  hid.clearTransportFault();
+  readViews(hid, after);
+  CHECK(allZero(after.rel, 5) && sameBytes(after.abs, center.abs, 5));
+  CHECK(hid.tryAbsolute(0.75f));
+  readViews(hid, after);
+  CHECK(after.abs[0] == 0 && !sameBytes(after.abs, center.abs, 5) &&
+        after.abs[2] == 95 && allZero(after.rel, 5));
+  complete(1);
+  // 第三种成功提交入口：切回相对模式后tryRelative恢复相对视图。
+  hid.reportFailed(1);
+  mockusb::endpoints[1].ready = true;
+  hid.clearTransportFault();
+  CHECK(hid.setAbsoluteMode(false));
+  readViews(hid, after);
+  CHECK(allZero(after.rel, 5)); // 切换模式本身不是一次成功提交。
+  CHECK(hid.tryRelative(0, 0));
+  readViews(hid, after);
+  CHECK(after.rel[0] == 2); // 保留的按钮缓存重新生效。
+  complete(1);
+  // 键盘失败不会误伤鼠标视图。
+  const auto mouse_before = after;
+  hid.reportFailed(0);
+  hid.clearTransportFault();
+  readViews(hid, after);
+  CHECK(allZero(after.kb, 29) && sameBytes(after.rel, mouse_before.rel, 5) &&
+        sameBytes(after.abs, mouse_before.abs, 5));
+  // 越界实例号被忽略：不计失败、不置故障、不作废任何视图。
+  usb::HidStats before_stats;
+  CHECK(hid.readStats(before_stats));
+  hid.reportFailed(2);
+  hid.reportFailed(255);
+  usb::HidStats after_stats;
+  CHECK(hid.readStats(after_stats) && after_stats.failed == before_stats.failed);
+  CHECK(!hid.transportFaulted());
+  readViews(hid, after);
+  CHECK(sameBytes(after.rel, mouse_before.rel, 5));
+  CHECK(mockusb::unlocked_access == 0 && !__usb_mutex.locked);
+  return 0;
+}
+// 完成长度不符同样走失败路径并作废快照（不是仅看failed回调）。
+extern "C" int test_transport_bad_completion_length_invalidates_snapshot() {
+  auto &hid = usb::normalHid();
+  CHECK(hid.configureBeforeConnect());
+  common::KeyboardState state;
+  state.keys[0] = 0x10;
+  CHECK(hid.tryKeyboard(state));
+  complete(0);
+  uint8_t kb[29]{};
+  CHECK(hid.getKeyboard(0, HID_REPORT_TYPE_INPUT, kb, 29) == 29 && kb[1] == 0x10);
+  hid.reportCompleted(0, 28); // 键盘有效完成长度只能是29。
+  CHECK(hid.transportFaulted());
+  CHECK(hid.getKeyboard(0, HID_REPORT_TYPE_INPUT, kb, 29) == 29 &&
+        allZero(kb, 29));
+  hid.clearTransportFault();
+  CHECK(hid.tryKeyboard(state));
+  CHECK(hid.getKeyboard(0, HID_REPORT_TYPE_INPUT, kb, 29) == 29 && kb[1] == 0x10);
+  return 0;
+}
+// USB 断连或挂起时同步作废键鼠控制读快照，防止恢复重建前 GET_REPORT 返回旧按键。
+extern "C" int test_transport_disconnect_invalidates_control_read_snapshots() {
+  auto &backend = usb::usbBackend();
+  CHECK(backend.configureBeforeConnect(0));
+  auto &hid = usb::normalHid();
+  common::KeyboardState state;
+  state.keys[0] = 0x10;
+  state.modifiers = 1;
+  CHECK(hid.tryKeyboard(state));
+  complete(0);
+  CHECK(hid.tryMouseButtons(3));
+  complete(1);
+  ControlViews before;
+  readViews(hid, before);
+  CHECK(before.kb[0] == 1 && before.kb[1] == 0x10 && before.rel[0] == 3);
+  backend.disconnect();
+  ControlViews after;
+  readViews(hid, after);
+  CHECK(allZero(after.kb, 29) && allZero(after.rel, 5));
+  CHECK(hid.tryKeyboard(state));
+  complete(0);
+  readViews(hid, after);
+  CHECK(after.kb[0] == 1 && after.kb[1] == 0x10);
   return 0;
 }
