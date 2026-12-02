@@ -189,6 +189,7 @@ input[type=range]{accent-color:#E2779F;flex:1}
 
 /* 状态栏 */
 .foot{display:flex;align-items:center;justify-content:space-between;gap:20px;padding:9px 24px;background:rgba(255,255,255,.88);border-top:2px dotted #BFE3F3;font-size:13px;color:var(--muted)}
+.foot-ver{font-family:var(--mono);font-size:12px;color:var(--faint)}
 .foot .sim{display:flex;align-items:center;gap:8px}
 .foot select{height:30px;border-radius:10px;border:2px solid var(--blue-line);padding:0 8px;font-size:13px;background:#fff}
 .dirtytag{color:var(--warn-ink);font-weight:700}

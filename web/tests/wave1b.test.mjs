@@ -195,3 +195,9 @@ test('自动重连序号校验与 ACK 前未确认断开文案', async () => {
   assert.equal(u.kind, 'warn'); assert.match(u.body, /RPI-RP2/); assert.equal(u.action.id, 'reconnect');
   assert.equal(connectionStateText({ alive: false, drop: { uncertain: 'enter_bootloader' } }), '结果未知 / 连接已断');
 });
+
+test('底栏左下角展示等宽 Web 版本号', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const html = await readFile(new URL('../index.html', import.meta.url), 'utf8');
+  assert.match(html, /id="web-version"[^>]*>v\d+\.\d+/);
+});
