@@ -11,7 +11,7 @@ import { keys, fromEvent, fromCharacter, actionLabel, actionShort } from './keyb
 import { hallFields, knobFields, assert } from './config.js';
 import { archive, exportSnapshot, importSnapshot, parseArchive } from './snapshot.js';
 import { FirmwareUpdate } from './update/controller.js';
-import { attachManualKnob, projectPreview } from './knob-preview.js';
+import { attachManualKnob, projectPreview, sliderFill } from './knob-preview.js';
 import { mountIntegration, pollIntegration, lockIntegration, hasIo4Draft, hasModeDraft, getModeDraft, resetModeDraft, hasCalibrationJob, getMotion } from './integration.js';
 import { createPalette, rgbToHex, hexToRgb } from './colors.js';
 import { changeList, keyName, knobName, effectName } from './history.js';
@@ -346,8 +346,10 @@ function paintSlider(target) {
   const on = !!target?.valid; if (panel.slider.classList.contains('off') === on) panel.slider.classList.toggle('off', !on);
   if (!on) return;
   for (const [key, source] of [['p', target.p], ['out', target.out]]) { const gap = source - shown.hall[key]; shown.hall[key] = Math.abs(gap) < .0005 ? source : shown.hall[key] + gap * .22; }
-  setLeft(panel.thumb, clamp01(shown.hall.p) * 100 + '%'); setLeft(panel.pin, clamp01(shown.hall.out) * 100 + '%');
-  const width = clamp01(shown.hall.out) * 100 + '%'; if (panel.fill.style.width !== width) panel.fill.style.width = width;
+  const out = clamp01(shown.hall.out), fill = sliderFill(out);
+  setLeft(panel.thumb, clamp01(shown.hall.p) * 100 + '%'); setLeft(panel.pin, out * 100 + '%');
+  setLeft(panel.fill, fill.left + '%');
+  const width = fill.width + '%'; if (panel.fill.style.width !== width) panel.fill.style.width = width;
 }
 const SENSOR_KEY = { slider: 'hall', knobL: 'knob0', knobR: 'knob1' };
 /** 当前选中传感器的警示（去抖后）；模拟会话、旧固件或未连接时不提示。 */

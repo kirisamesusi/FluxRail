@@ -205,3 +205,16 @@ test('设备面板点击左右旋钮与滑轨会切换右侧检查器', async ()
   const app = await readFile(new URL('../src/app.js', import.meta.url), 'utf8');
   assert.match(app, /\['knobL',\s*'knobR',\s*'slider'\][\s\S]*?\.onclick\s*=[\s\S]*?select\(\{\s*type\s*\}\)/);
 });
+
+test('滑轨填充条从中间基准点（50%）向输出位置左右展开', async () => {
+  const { sliderFill } = await import('../src/knob-preview.js');
+  const near = (a, b) => Math.abs(a - b) < 1e-9;
+  assert.deepEqual(sliderFill(0.5), { left: 50, width: 0 });
+  assert.deepEqual(sliderFill(0.75), { left: 50, width: 25 });
+  assert.deepEqual(sliderFill(0.25), { left: 25, width: 25 });
+  const right = sliderFill(0.8); assert(near(right.left, 50) && near(right.width, 30));
+  const left = sliderFill(0.1); assert(near(left.left, 10) && near(left.width, 40));
+  assert.deepEqual(sliderFill(-0.2), { left: 0, width: 50 });
+  assert.deepEqual(sliderFill(1.5), { left: 50, width: 50 });
+  assert.deepEqual(sliderFill(NaN), { left: 50, width: 0 });
+});
