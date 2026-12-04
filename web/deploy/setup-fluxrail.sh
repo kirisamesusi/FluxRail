@@ -221,26 +221,26 @@ setup_github() {
             say '无法创建web-test环境；检查仓库权限/方案。请按部署指南的手动兼容方案处理。'
             return
         fi
-        # If interrupted here, a rerun still ensures a test-only branch policy below.
+        # If interrupted here, a rerun still ensures a main branch policy below.
     fi
     local custom names
     custom=$(gh api "$environment" --jq '.deployment_branch_policy.custom_branch_policies // false')
     if [[ "$custom" == true ]]; then
         names=$(gh api "$environment/deployment-branch-policies" --jq '.branch_policies[] | select(.type == "branch" or .type == null) | .name')
-        if ! grep -Fxq test <<< "$names"; then
-            printf '%s\n' '{"name":"test","type":"branch"}' > "$STATE/github-branch-request.json"
-            gh api --method POST "$environment/deployment-branch-policies" --input "$STATE/github-branch-request.json" >/dev/null || { say 'test部署分支设置失败，请手动检查Environment策略。'; return; }
+        if ! grep -Fxq main <<< "$names"; then
+            printf '%s\n' '{"name":"main","type":"branch"}' > "$STATE/github-branch-request.json"
+            gh api --method POST "$environment/deployment-branch-policies" --input "$STATE/github-branch-request.json" >/dev/null || { say 'main部署分支设置失败，请手动检查Environment策略。'; return; }
         fi
     fi
-    say '保留已有Environment审核/分支策略；工作流自身仍只允许test。已有审核规则可能需要每次人工审核。'
+    say '保留已有Environment审核/分支策略；工作流自身只允许main。已有审核规则可能需要每次人工审核。'
     gh secret set DEPLOY_HOST --repo "$REPO" --env web-test < "$STATE/DEPLOY_HOST"
     gh secret set DEPLOY_PORT --repo "$REPO" --env web-test < "$STATE/DEPLOY_PORT"
     gh secret set DEPLOY_SSH_KEY --repo "$REPO" --env web-test < "$STATE/fluxrail-actions"
     gh secret set DEPLOY_KNOWN_HOSTS --repo "$REPO" --env web-test < "$STATE/known_hosts"
     gh variable set DEPLOY_DOMAIN --repo "$REPO" --env web-test --body "$DOMAIN"
     say 'GitHub部署参数已写入web-test。'
-    if ! gh api "repos/$REPO/contents/.github/workflows/deploy-web.yml?ref=test" >/dev/null 2>&1; then
-        say '远端test尚未检测到部署工作流；请在本地提交并推送准备好的部署文件。'
+    if ! gh api "repos/$REPO/contents/.github/workflows/deploy-web.yml?ref=main" >/dev/null 2>&1; then
+        say '远端main尚未检测到部署工作流；请在本地提交并推送准备好的部署文件。'
     fi
     if confirm '现在退出本服务器的GitHub CLI登录（不会删除已写入Secrets）吗'; then
         gh auth logout --hostname github.com
@@ -284,7 +284,7 @@ main() {
     setup_https
     setup_github
     say "配置流程结束。浏览器检查：https://$DOMAIN"
-    say '首次网页来自部署包快照。后续自动更新需要：本地test分支提交并推送部署工作流/脚本及要展示的Web改动。脚本不会替你提交或推送代码。'
+    say '首次网页来自部署包快照。后续自动更新需要：本地main分支提交并推送部署工作流/脚本及要展示的Web改动。脚本不会替你提交或推送代码。'
     say "部署密钥/参数保存于$STATE，仅root可读；重复运行会复用密钥、保留现有网页和TLS配置。"
     say '若跳过证书或GitHub授权，相应步骤仍未完成，可准备好后重跑。云安全组、公网访问和真实Web Serial需人工检查。'
 }

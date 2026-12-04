@@ -2,7 +2,7 @@ name: Deploy FluxRail Web
 
 on:
   push:
-    branches: [test]
+    branches: [main]
     paths:
       - 'web/**'
       - 'LICENSE'
@@ -18,7 +18,7 @@ concurrency:
 
 jobs:
   deploy:
-    if: github.ref == 'refs/heads/test'
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: web-test

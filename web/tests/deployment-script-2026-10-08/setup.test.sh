@@ -104,11 +104,11 @@ gh() {
     esac
     if [[ "$1" == api ]]; then
         case "$2" in
-            *deployment-branch-policies) printf 'test\n'; return 0 ;;
+            *deployment-branch-policies) printf 'main\n'; return 0 ;;
             *environments/web-test)
                 if [[ "${3:-}" == --jq ]]; then printf 'true\n'; else printf '{}\n'; fi
                 return 0 ;;
-            *contents/*) return 0 ;;
+            *contents/.github/workflows/deploy-web.yml\?ref=main) return 0 ;;
             *) printf 'kirisamesusi/FluxRail\n'; return 0 ;;
         esac
     fi
@@ -120,6 +120,7 @@ cmp "$STATE/fluxrail-actions" "$fixture/secret-DEPLOY_SSH_KEY"
 ! grep -Fq TEST_PRIVATE_KEY_NEVER_PRINT "$fixture/github-output.txt"
 ! grep -Fq TEST_PRIVATE_KEY_NEVER_PRINT "$fixture/gh-commands.txt"
 ! grep -Fq 'method PUT' "$fixture/gh-commands.txt"
+grep -Fq 'contents/.github/workflows/deploy-web.yml?ref=main' "$fixture/gh-commands.txt"
 grep -Fq 'variable set DEPLOY_DOMAIN --repo kirisamesusi/FluxRail --env web-test --body fluxrail.baka.moe' "$fixture/gh-commands.txt"
 pass 'GitHub mocked secrets use stdin/environment; no key logging or existing environment replacement'
 
