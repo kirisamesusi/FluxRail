@@ -1,6 +1,6 @@
 # Web 部署：Ubuntu 24.04、Nginx、HTTPS、GitHub Actions
 
-日期：2026-10-07（北京时间）。目标域名：`fluxrail.baka.moe`，仓库开发分支：`test`。这是朋友预览/测试站，不表示固件或最终硬件正式验收。
+日期：2026-10-07（北京时间）。目标域名：`fluxrail.baka.moe`，仓库开发分支：`test`。2026-12-04 起，Web 自动部署使用 `main`。这是朋友预览/测试站，不表示固件或最终硬件正式验收。
 
 ## 2026-10-08：从第3步之后使用交互部署包
 
@@ -26,7 +26,7 @@ sudo bash setup-fluxrail.sh
 
 脚本不启用、重启或修改UFW，不重启服务器，不安装Node，也不修改Nginx主文件或其他站点。UFW未启用时添加规则暂不生效；云商安全组独立生效，请在云控制台放行80/443和实际SSH端口。无需为了添加规则重启机器。
 
-初次网页来自部署包生成时的本地快照（包括当前未提交Web运行修改）；未来Actions仅发布GitHub test分支已提交内容。工作流仍需从本地提交并推送，脚本不会自动提交/推送。中途跳过/失败可重跑，已有网页、密钥、TLS配置保留；域名/目录冲突则停止。单独复制脚本而没有site目录时只安装准备页面。
+初次网页来自部署包生成时的本地快照（包括当前未提交Web运行修改）；未来Actions仅发布GitHub main分支已提交内容。工作流仍需从本地提交并推送，脚本不会自动提交/推送。中途跳过/失败可重跑，已有网页、密钥、TLS配置保留；域名/目录冲突则停止。单独复制脚本而没有site目录时只安装准备页面。
 
 重新打包当前网页时，从仓库根目录运行 `python web/deploy/package-setup.py outputs/新的文件名.tar.gz`；已有输出拒绝覆盖，同日多次交付用不同文件名。本次交互脚本仅本地语法/隔离模拟验证，Ubuntu安装、GitHub登录和证书真实执行仍待用户服务器操作。
 
@@ -35,7 +35,7 @@ sudo bash setup-fluxrail.sh
 当前 Web 是原生 ES 模块，无服务端 API、数据库或 npm 依赖。服务器由 Nginx 直接提供静态文件；Node.js 24 用于 GitHub Actions 测试，服务器可选安装。不需要 PM2、Node 常驻进程或开放4174端口。开发仍用根目录 `node web/server.mjs`。
 
 ```text
-push test（web 更新）
+push main（Web 更新）
   → GitHub Actions：Node 24 / npm test
   → 导出浏览器所需文件
   → SSH / rsync 上传独立版本目录
@@ -53,7 +53,7 @@ push test（web 更新）
 | [nginx.conf](../web/deploy/nginx.conf) | `fluxrail.baka.moe` 的 HTTP 初始配置；Certbot 后续加入 TLS |
 | [prepare-site.mjs](../web/deploy/prepare-site.mjs) | 导出 HTML/CSS、src JS、运行图片、许可证，以及模拟必需的 `tests/golden.js` |
 | [activate-release.sh](../web/deploy/activate-release.sh) | 切换版本并检查本机 Nginx HTTPS；失败回滚 |
-| [deploy-web.yml](../.github/workflows/deploy-web.yml) | 跟随 `test` 分支 Web 更新；测试通过才部署 |
+| [deploy-web.yml](../.github/workflows/deploy-web.yml) | 跟随 `main` 分支 Web 更新；测试通过才部署 |
 
 没有上传仓库、固件、测试报告、设计原图、凭据和备份；唯一公开的测试目录文件是模拟器依赖的 `tests/golden.js`。输出目录必须不存在，脚本不会清空旧目录。部署目录保留历史版本，不自动删除。
 
@@ -239,7 +239,7 @@ ssh-keygen -lf "$env:USERPROFILE\.ssh\fluxrail-known-hosts"
 
 ## 8. GitHub 设置与第一次自动发布
 
-仓库 `kirisamesusi/FluxRail` → Settings → Environments → 建立 **web-test**。如果当前仓库方案/权限不能使用 Environment，则使用仓库级 Secrets/Variables，并从工作流删除 `environment: web-test`；仍须保持只允许 test 分支部署。
+仓库 `kirisamesusi/FluxRail` → Settings → Environments → 建立 **web-test**。如果当前仓库方案/权限不能使用 Environment，则使用仓库级 Secrets/Variables，并从工作流删除 `environment: web-test`；仍须保持只允许 main 分支部署。
 
 在该 Environment 的 Secrets 加入：
 
@@ -256,15 +256,15 @@ ssh-keygen -lf "$env:USERPROFILE\.ssh\fluxrail-known-hosts"
 | --- | --- |
 | DEPLOY_DOMAIN | fluxrail.baka.moe |
 
-私钥直接粘贴到 GitHub Secrets 页面，不放到代码、Issues、日志或聊天里。若设置 Environment 的 Deployment branches，选择仅 `test`。如果希望完全自动部署，不启用每次部署人工审核。
+私钥直接粘贴到 GitHub Secrets 页面，不放到代码、Issues、日志或聊天里。若设置 Environment 的 Deployment branches，选择仅 `main`。如果希望完全自动部署，不启用每次部署人工审核。
 
-本次新增工作流、部署脚本和文档尚未自动提交或推送。将部署文件随你确认要公开测试的 Web 改动一起提交到 `test` 并 push，GitHub 的 Actions 页面就会运行 **Deploy FluxRail Web**。工作流监听 `web/**`、LICENSE和工作流文件变化，纯固件更新不重新部署页面。
+将 Web 改动提交并推送到 `main`，GitHub 的 Actions 页面就会运行 **Deploy FluxRail Web**。工作流监听 `web/**`、LICENSE和工作流文件变化，纯固件更新不重新部署页面。
 
 Actions 流程：Node 24 → 九套 `npm test` → 导出运行文件 → 上传 `/srv/fluxrail/releases/<SHA>-<run>-<attempt>/` → 原子切换 `current` → 通过本机443验证部署版本。全程不需要 root、sudo、Nginx重启或服务器 Node。没有依赖锁文件，所以没有 `npm ci` 步骤。
 
 10/07部署准备检查曾有两项UF2提示断言失败（73项中71项通过），见[当日本地验证](../web/tests/deployment-2026-10-07/README.md)。2026-10-08用户要求测试适配当前Web显示，保留功能检查并调整提示节点后，专项8/8、完整73/73通过，见[新记录](../web/tests/uf2-current-web-2026-10-08/README.md)。`npm test`部署门槛继续保留；这次没有修改页面、执行服务器/Actions或公网发布，软件通过不证明旧固定说明目标或设备验收。
 
-`workflow_dispatch` 已保留，只允许选择 `test`。GitHub 的手动 Run workflow 通常要求工作流也存在于默认分支；本仓库 main 保留历史，不必为了出现该按钮修改历史分支。首次使用依靠向 `test` 推送触发即可；后续失败可在 Actions 页面 Re-run jobs。
+`workflow_dispatch` 仍可从 Actions 页面手动运行，执行部署时须选择 `main`。运行失败后可在 Actions 页面重新运行。
 
 只有推到 GitHub 的已提交 Web 内容会部署；本地未提交的改动不会随工作流上传。
 
